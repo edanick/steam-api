@@ -1,0 +1,16 @@
+{
+    name: "steam_test",
+    version: "0.1.0",
+    description: "Headless steam_api.qs checks: no-Steam degrade path, decoders, simulated callbacks",
+    author: "Silver",
+    copyright: "Copyright 2026 Silver",
+    entry: "src/test.sr",
+    sources: [ "src" ],
+    output: "build/steam_test.exe",
+    type: "console",
+    imports: [ "../../build/steam_api.qs" ],
+    nativeModules: [
+        { module: "steam", windows: "steam_api64.dll", linux: "libsteam_api.so" },
+        { module: "steamlibc", windows: "ucrtbase.dll", linux: "libc.so.6" }
+    ]
+}

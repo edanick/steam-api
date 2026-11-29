@@ -1,0 +1,3 @@
+# Compiler output (silverc): steam_api.qs + example binaries.
+# Regenerate with: silverc steam_api.srp
+build/

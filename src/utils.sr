@@ -1,0 +1,72 @@
+mod export steam_api;
+
+// utils.sr -- SteamUtils (features 9 + 10): app id, overlay availability,
+// Big Picture, and avatar image fetch (handles come from
+// SteamFriends.avatarHandle).
+//
+// RGBA images are width * height * 4 bytes, row-major, top-left first.
+// A Silver byte[] is dense in memory (Steam writes it directly), but b[i]
+// reads an 8-byte slot, so read single bytes with imageByteAt.
+
+class SteamUtils {
+    construct() {
+    }
+
+    public int appID() {
+        int u = steamIface(STEAM_SLOT_UTILS);
+        if (u == 0) { return 0; }
+        return steamU32(SteamAPI_ISteamUtils_GetAppID(u));
+    }
+
+    public int secondsSinceAppActive() {
+        int u = steamIface(STEAM_SLOT_UTILS);
+        if (u == 0) { return 0; }
+        return steamU32(SteamAPI_ISteamUtils_GetSecondsSinceAppActive(u));
+    }
+
+    // False when the user disabled the overlay or it could not hook the
+    // game's renderer (console programs never get one).
+    public bool overlayEnabled() {
+        int u = steamIface(STEAM_SLOT_UTILS);
+        if (u == 0) { return false; }
+        return steamBool(SteamAPI_ISteamUtils_IsOverlayEnabled(u));
+    }
+
+    public bool steamInBigPicture() {
+        int u = steamIface(STEAM_SLOT_UTILS);
+        if (u == 0) { return false; }
+        return steamBool(SteamAPI_ISteamUtils_IsSteamInBigPictureMode(u));
+    }
+
+    // width[0] / height[0] receive the image size in pixels.
+    public bool getImageSize(int imageHandle, int[] width, int[] height) {
+        int u = steamIface(STEAM_SLOT_UTILS);
+        if (u == 0 || imageHandle <= 0) { return false; }
+        if (width == null || height == null) { return false; }
+        if (width.length < 1 || height.length < 1) { return false; }
+        int[] w = new int[2];
+        int[] h = new int[2];
+        if (steamBool(SteamAPI_ISteamUtils_GetImageSize(u, imageHandle, w, h)) == false) { return false; }
+        width[0] = steamU32(w[0]);
+        height[0] = steamU32(h[0]);
+        return true;
+    }
+
+    // size: bytes Steam may write (width * height * 4), at most rgba.length.
+    public bool getImageRGBA(int imageHandle, byte[] rgba, int size) {
+        int u = steamIface(STEAM_SLOT_UTILS);
+        if (u == 0 || imageHandle <= 0 || rgba == null) { return false; }
+        if (size <= 0 || size > rgba.length) { return false; }
+        return steamBool(SteamAPI_ISteamUtils_GetImageRGBA(u, imageHandle, rgba, size));
+    }
+
+    // One byte of an RGBA buffer filled by getImageRGBA (offset = (y * width
+    // + x) * 4 + channel, channel 0 red .. 3 alpha).
+    public int imageByteAt(byte[] rgba, int offset) {
+        if (rgba == null || offset < 0 || offset >= rgba.length) { return 0; }
+        return (rgba[offset / 8] >> ((offset % 8) * 8)) & 0xFF;
+    }
+
+    public void destroy() {
+    }
+}

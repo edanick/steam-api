@@ -1,0 +1,217 @@
+mod export steam_api;
+
+// stats.sr -- SteamStats (features 3 + 4): achievements, int and float
+// stats, store, and the UserStatsReceived_t / UserStatsStored_t /
+// UserAchievementStored_t callbacks.
+//
+// Since SDK 1.61 Steam fetches the local user's stats during init and
+// announces them with UserStatsReceived_t; request() re-fetches through
+// RequestUserStats(own id). Set calls only change the local cache: store()
+// uploads, and stored() turns true when UserStatsStored_t reports OK.
+//
+// Float stats: getStatFloatScaled reads the float* out-param and decodes it
+// to millionths. setStatFloatScaled is BLOCKED (SPEC S11.10): SetStatFloat
+// takes its value in XMM2 and silverc 0.7.9 never loads XMM registers for
+// native calls, so the call would store garbage. It returns false and sets
+// errorText() instead of writing a wrong value.
+
+class SteamStats {
+    private bool rdone;
+    private bool sdone;
+    private int rresult;
+    private int sresult;
+    private int pendingCall;
+    private string lastAch;
+    private int achCur;
+    private int achMax;
+    private string err;
+    private void () hAch;
+    private void () hStored;
+    private void () hReceived;
+    private bool hasAch;
+    private bool hasStored;
+    private bool hasReceived;
+
+    construct() {
+        this.rdone = false;
+        this.sdone = false;
+        this.rresult = 0;
+        this.sresult = 0;
+        this.pendingCall = 0;
+        this.lastAch = "";
+        this.achCur = 0;
+        this.achMax = 0;
+        this.err = "";
+        this.hasAch = false;
+        this.hasStored = false;
+        this.hasReceived = false;
+    }
+
+    // Re-fetch the local user's stats + achievements. True when the request
+    // was issued; requestDone() turns true when UserStatsReceived_t lands.
+    public bool request() {
+        int s = steamIface(STEAM_SLOT_STATS);
+        int u = steamIface(STEAM_SLOT_USER);
+        if (s == 0 || u == 0) { return false; }
+        int me = SteamAPI_ISteamUser_GetSteamID(u);
+        int call = SteamAPI_ISteamUserStats_RequestUserStats(s, me);
+        this.pendingCall = call;
+        return call != 0;
+    }
+
+    public bool requestDone() { return this.rdone; }
+
+    // EResult of the last UserStatsReceived_t / UserStatsStored_t (1 = OK).
+    public int receiveResult() { return this.rresult; }
+    public int storeResult() { return this.sresult; }
+
+    public string errorText() { return this.err; }
+
+    // ---- stats ----
+
+    public int getStatInt(string statName) {
+        int s = steamIface(STEAM_SLOT_STATS);
+        if (s == 0 || statName == null) { return 0; }
+        int[] out = new int[2];
+        if (steamBool(SteamAPI_ISteamUserStats_GetStatInt32(s, statName, out)) == false) { return 0; }
+        return steamI32(out[0]);
+    }
+
+    public bool setStatInt(string statName, int value) {
+        int s = steamIface(STEAM_SLOT_STATS);
+        if (s == 0 || statName == null) { return false; }
+        return steamBool(SteamAPI_ISteamUserStats_SetStatInt32(s, statName, value & 0xFFFFFFFF));
+    }
+
+    // Float stat in millionths (1.5 -> 1500000).
+    public int getStatFloatScaled(string statName) {
+        int s = steamIface(STEAM_SLOT_STATS);
+        if (s == 0 || statName == null) { return 0; }
+        int[] out = new int[2];
+        if (steamBool(SteamAPI_ISteamUserStats_GetStatFloat(s, statName, out)) == false) { return 0; }
+        return steamFloatMillionths(out[0]);
+    }
+
+    public bool setStatFloatScaled(string statName, int millionths) {
+        this.err = "setStatFloatScaled is blocked: silverc passes no float arguments to native calls (SPEC S11.10)";
+        return false;
+    }
+
+    // ---- achievements ----
+
+    public bool getAchievement(string achievementName) {
+        int s = steamIface(STEAM_SLOT_STATS);
+        if (s == 0 || achievementName == null) { return false; }
+        int[] out = new int[2];
+        if (steamBool(SteamAPI_ISteamUserStats_GetAchievement(s, achievementName, out)) == false) { return false; }
+        return (out[0] & 0xFF) != 0;
+    }
+
+    public bool setAchievement(string achievementName) {
+        int s = steamIface(STEAM_SLOT_STATS);
+        if (s == 0 || achievementName == null) { return false; }
+        return steamBool(SteamAPI_ISteamUserStats_SetAchievement(s, achievementName));
+    }
+
+    public bool clearAchievement(string achievementName) {
+        int s = steamIface(STEAM_SLOT_STATS);
+        if (s == 0 || achievementName == null) { return false; }
+        return steamBool(SteamAPI_ISteamUserStats_ClearAchievement(s, achievementName));
+    }
+
+    // attributeName: "name", "desc" or "hidden" ("" when unknown).
+    public string achievementAttribute(string achievementName, string attributeName) {
+        int s = steamIface(STEAM_SLOT_STATS);
+        if (s == 0 || achievementName == null || attributeName == null) { return ""; }
+        return steamStr(SteamAPI_ISteamUserStats_GetAchievementDisplayAttribute(s, achievementName, attributeName));
+    }
+
+    public int achievementCount() {
+        int s = steamIface(STEAM_SLOT_STATS);
+        if (s == 0) { return 0; }
+        return steamU32(SteamAPI_ISteamUserStats_GetNumAchievements(s));
+    }
+
+    // API name of achievement #index (the name the other calls take).
+    public string achievementNameAt(int index) {
+        int s = steamIface(STEAM_SLOT_STATS);
+        if (s == 0 || index < 0 || index >= this.achievementCount()) { return ""; }
+        return steamStr(SteamAPI_ISteamUserStats_GetAchievementName(s, index));
+    }
+
+    // ---- store ----
+
+    public bool store() {
+        int s = steamIface(STEAM_SLOT_STATS);
+        if (s == 0) { return false; }
+        this.sdone = false;
+        return steamBool(SteamAPI_ISteamUserStats_StoreStats(s));
+    }
+
+    public bool stored() { return this.sdone; }
+
+    // ---- events ----
+
+    public void onAchievementUnlocked(void () handler) {
+        this.hAch = handler;
+        this.hasAch = true;
+    }
+
+    public void onStatsStored(void () handler) {
+        this.hStored = handler;
+        this.hasStored = true;
+    }
+
+    public void onStatsReceived(void () handler) {
+        this.hReceived = handler;
+        this.hasReceived = true;
+    }
+
+    // Achievement named by the last UserAchievementStored_t, and its progress
+    // (max 0 = a real unlock; max > 0 = a progress notification).
+    public string lastAchievementName() { return this.lastAch; }
+    public int lastAchievementProgress() { return this.achCur; }
+    public int lastAchievementMaxProgress() { return this.achMax; }
+
+    // Pump side: decode one payload this facade owns. Returns true when an
+    // achievement was unlocked (for the generic SteamCallbacks handler).
+    public bool dispatch(int callbackID, int[] payload, int payloadBytes) {
+        if (callbackID == STEAM_CB_STATS_RECEIVED) {
+            if (payloadBytes < 12) { return false; }
+            this.rresult = steamI32At(payload, 8);
+            int who = 0;
+            if (payloadBytes >= 20) { who = steamU64At(payload, 12); }
+            int u = steamIface(STEAM_SLOT_USER);
+            bool mine = true;
+            if (u != 0 && who != 0) { mine = who == SteamAPI_ISteamUser_GetSteamID(u); }
+            if (mine == false) { return false; }
+            this.rdone = this.rresult == STEAM_RESULT_OK;
+            this.pendingCall = 0;
+            if (this.hasReceived) { this.hReceived(); }
+            return false;
+        }
+        if (callbackID == STEAM_CB_STATS_STORED) {
+            if (payloadBytes < 12) { return false; }
+            this.sresult = steamI32At(payload, 8);
+            this.sdone = this.sresult == STEAM_RESULT_OK;
+            if (this.hasStored) { this.hStored(); }
+            return false;
+        }
+        if (callbackID == STEAM_CB_ACHIEVEMENT_STORED) {
+            if (payloadBytes < 148) { return false; }
+            this.lastAch = steamCStrAt(payload, 9, 128);
+            this.achCur = steamU32At(payload, 140);
+            this.achMax = steamU32At(payload, 144);
+            if (this.achMax != 0) { return false; }
+            if (this.hasAch) { this.hAch(); }
+            return true;
+        }
+        return false;
+    }
+
+    public void destroy() {
+        this.hasAch = false;
+        this.hasStored = false;
+        this.hasReceived = false;
+    }
+}

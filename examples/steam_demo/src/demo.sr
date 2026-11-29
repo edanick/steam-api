@@ -1,0 +1,263 @@
+// demo.sr -- steam_api.qs feature tour on a real Steam client (SPEC M7).
+//
+// Needs steam_api64.dll (Windows) / libsteam_api.so (Linux) next to the
+// executable, a running + logged-in Steam client, and an app id: put a
+// steam_appid.txt containing 480 (Valve's public "Spacewar" test app) next
+// to the executable. Without any of these, init() fails, the reason is
+// printed, and the demo exits 0 -- the game-keeps-running path.
+//
+//   steam_demo                 identity, friends, presence, stats, avatar
+//   steam_demo --achieve       + unlock ACH_WIN_ONE_GAME, store, then clear
+//                                 it again and store (account left as found)
+//   steam_demo --lobby         + friends-only lobby round trip: create,
+//                                 enter, data, chat echo, leave
+//   steam_demo --overlay       + open the Friends overlay (only visible in a
+//                                 program that renders; console runs log it)
+//   steam_demo --seconds N     keep pumping for N more seconds (default 3)
+//
+// Running it shows "Spacewar" as the game being played on the account's
+// Steam profile while it runs; shutdown() clears the rich presence.
+
+import * from steam_api;
+
+Steam[] DEMO_STEAM = [null];
+// [0] lobby created, [1] entered, [2] chat seen, [3] stored, [4] unlocked,
+// [5] invites, [6] overlay toggles, [7] stats received, [8] avatar loaded
+int[] DEMO_EVENTS = new int[12];
+
+string demoYes(bool value) {
+    if (value) { return "yes"; }
+    return "no";
+}
+
+bool demoFlag(string flag) {
+    string[] cli = cargs();
+    for (int i = 1; i < cli.length; i++) {
+        if (cli[i] == flag) { return true; }
+    }
+    return false;
+}
+
+int demoIntArg(string flag, int fallback) {
+    string[] cli = cargs();
+    for (int i = 1; i < cli.length - 1; i++) {
+        if (cli[i] == flag) { return int(cli[i + 1]); }
+    }
+    return fallback;
+}
+
+// Pump about every 16 ms until done(slot) or the time runs out.
+bool demoWaitFor(int slot, int timeoutMs) {
+    Steam steam = DEMO_STEAM[0];
+    int waited = 0;
+    while (waited < timeoutMs) {
+        steam.pump();
+        if (DEMO_EVENTS[slot] > 0) { return true; }
+        sleep(16);
+        waited += 16;
+    }
+    return false;
+}
+
+void demoWire(Steam steam) {
+    steam.lobby().onLobbyCreated((void () {
+        DEMO_EVENTS[0] = DEMO_EVENTS[0] + 1;
+        printline("  [event] lobby created, result " + DEMO_STEAM[0].lobby().lastResult());
+    }));
+    steam.lobby().onLobbyEntered((void () {
+        DEMO_EVENTS[1] = DEMO_EVENTS[1] + 1;
+        printline("  [event] lobby entered: " + DEMO_STEAM[0].lobby().lobbyID());
+    }));
+    steam.lobby().onChatMessage((void () {
+        DEMO_EVENTS[2] = DEMO_EVENTS[2] + 1;
+        SteamLobby lobby = DEMO_STEAM[0].lobby();
+        int last = lobby.chatCount() - 1;
+        printline("  [event] chat from " + DEMO_STEAM[0].friends().nameOf(lobby.chatSenderAt(last)) + ": " + lobby.chatAt(last));
+    }));
+    steam.lobby().onMemberJoined((void () {
+        printline("  [event] member joined: " + DEMO_STEAM[0].friends().nameOf(DEMO_STEAM[0].lobby().lastMemberID()));
+    }));
+    steam.lobby().onMemberLeft((void () {
+        printline("  [event] member left: " + DEMO_STEAM[0].lobby().lastMemberID());
+    }));
+    steam.callbacks().onLobbyInvite((void () {
+        DEMO_EVENTS[5] = DEMO_EVENTS[5] + 1;
+        SteamLobby lobby = DEMO_STEAM[0].lobby();
+        printline("  [event] lobby invite from " + DEMO_STEAM[0].friends().nameOf(lobby.inviteFromID()) + " to " + lobby.inviteLobbyID());
+        if (lobby.inviteAccepted()) {
+            printline("  [event] accepted in the Steam UI -> joining");
+            lobby.acceptInvite();
+        }
+    }));
+    steam.callbacks().onOverlayActive((void () {
+        DEMO_EVENTS[6] = DEMO_EVENTS[6] + 1;
+        if (DEMO_STEAM[0].friends().overlayActive()) {
+            printline("  [event] overlay opened");
+        } else {
+            printline("  [event] overlay closed");
+        }
+    }));
+    steam.stats().onStatsReceived((void () {
+        DEMO_EVENTS[7] = DEMO_EVENTS[7] + 1;
+    }));
+    steam.stats().onStatsStored((void () {
+        DEMO_EVENTS[3] = DEMO_EVENTS[3] + 1;
+        printline("  [event] stats stored, result " + DEMO_STEAM[0].stats().storeResult());
+    }));
+    steam.stats().onAchievementUnlocked((void () {
+        DEMO_EVENTS[4] = DEMO_EVENTS[4] + 1;
+        printline("  [event] achievement unlocked: " + DEMO_STEAM[0].stats().lastAchievementName());
+    }));
+    steam.friends().onAvatarLoaded((void () {
+        DEMO_EVENTS[8] = DEMO_EVENTS[8] + 1;
+    }));
+    steam.callbacks().onSteamShutdown((void () {
+        printline("  [event] Steam is shutting down");
+    }));
+}
+
+void demoIdentity(Steam steam) {
+    SteamUser user = steam.user();
+    int id = user.steamID();
+    printline("app id        : " + steam.appID());
+    printline("persona       : " + user.personaName());
+    printline("steam id      : " + id + " (account " + user.accountID() + ", " + user.accountType() + ", " + user.universe() + ")");
+    printline("level         : " + user.playerLevel());
+    printline("language      : " + steam.gameLanguage());
+    printline("data folder   : " + user.userDataFolder());
+    if (user.loggedOn()) { printline("logged on     : yes"); } else { printline("logged on     : no"); }
+    if (steam.utils().overlayEnabled()) { printline("overlay       : enabled"); } else { printline("overlay       : not hooked (no renderer)"); }
+    int ticket = user.authTicket();
+    printline("auth ticket   : handle " + ticket + ", " + user.authTicketSize() + " bytes");
+}
+
+void demoFriends(Steam steam) {
+    SteamFriends friends = steam.friends();
+    int n = friends.friendCount();
+    printline("friends       : " + n);
+    int shown = n;
+    if (shown > 10) { shown = 10; }
+    for (int i = 0; i < shown; i++) {
+        string line = "  " + friends.friendNameAt(i) + " [" + friends.friendStateAt(i) + "]";
+        string game = friends.friendGameAt(i);
+        if (game != "") { line = line + " " + game; }
+        int app = friends.friendGameIDAt(i);
+        if (app != 0) { line = line + " (app " + app + ")"; }
+        printline(line);
+    }
+}
+
+void demoStats(Steam steam) {
+    SteamStats stats = steam.stats();
+    if (stats.requestDone() == false) {
+        stats.request();
+        demoWaitFor(7, 5000);
+    }
+    if (stats.requestDone()) { printline("stats         : received"); } else { printline("stats         : not received (yet)"); }
+    int n = stats.achievementCount();
+    printline("achievements  : " + n);
+    for (int i = 0; i < n; i++) {
+        string api = stats.achievementNameAt(i);
+        string mark = "[ ]";
+        if (stats.getAchievement(api)) { mark = "[x]"; }
+        printline("  " + mark + " " + api + " -- " + stats.achievementAttribute(api, "name"));
+    }
+    printline("NumGames      : " + stats.getStatInt("NumGames"));
+    printline("FeetTraveled  : " + stats.getStatFloatScaled("FeetTraveled") + " millionths");
+}
+
+void demoAchievement(Steam steam) {
+    SteamStats stats = steam.stats();
+    string ach = "ACH_WIN_ONE_GAME";
+    bool had = stats.getAchievement(ach);
+    printline("achievement   : " + ach + " currently unlocked: " + demoYes(had));
+    if (stats.setAchievement(ach) == false) {
+        printline("  setAchievement failed (stats not received, or not app 480)");
+        return;
+    }
+    stats.store();
+    if (demoWaitFor(3, 5000)) { printline("  stored, unlocked: " + demoYes(stats.getAchievement(ach))); }
+    if (had) { return; }
+    DEMO_EVENTS[3] = 0;
+    stats.clearAchievement(ach);
+    stats.store();
+    if (demoWaitFor(3, 5000)) { printline("  cleared again, unlocked: " + demoYes(stats.getAchievement(ach))); }
+}
+
+void demoLobby(Steam steam) {
+    SteamLobby lobby = steam.lobby();
+    int call = lobby.createLobby(1, 4);
+    printline("lobby         : create call " + call);
+    if (call == 0) { return; }
+    if (demoWaitFor(1, 10000) == false) {
+        printline("  no LobbyEnter_t within 10 s");
+        return;
+    }
+    lobby.setLobbyData("name", "silver steam_api demo");
+    lobby.setMemberData("ready", "1");
+    printline("  joined: " + demoYes(lobby.joined()) + ", members " + lobby.memberCount() + ", owner " + steam.friends().nameOf(lobby.ownerID()));
+    printline("  lobby data name = " + lobby.lobbyData("name"));
+    printline("  my member data ready = " + lobby.memberData(steam.user().steamID(), "ready"));
+    for (int i = 0; i < lobby.memberCount(); i++) {
+        printline("  member " + i + ": " + steam.friends().nameOf(lobby.memberIDAt(i)));
+    }
+    if (lobby.sendChat("hello from Silver")) {
+        demoWaitFor(2, 5000);
+    }
+    printline("  chat lines " + lobby.chatCount());
+    lobby.leave();
+    printline("  left, joined: " + demoYes(lobby.joined()));
+}
+
+void demoAvatar(Steam steam) {
+    SteamUtils utils = steam.utils();
+    int me = steam.user().steamID();
+    int img = steam.friends().avatarHandle(me, 2);
+    if (img == -1) {
+        demoWaitFor(8, 3000);
+        img = steam.friends().avatarHandle(me, 2);
+    }
+    if (img <= 0) {
+        printline("avatar        : none (" + img + ")");
+        return;
+    }
+    int[] w = new int[1];
+    int[] h = new int[1];
+    if (utils.getImageSize(img, w, h) == false) { return; }
+    int size = w[0] * h[0] * 4;
+    byte[] rgba = new byte[size];
+    if (utils.getImageRGBA(img, rgba, size)) {
+        int at = ((h[0] / 2) * w[0] + w[0] / 2) * 4;
+        printline("avatar        : " + w[0] + "x" + h[0] + ", centre pixel rgba(" + utils.imageByteAt(rgba, at) + ", " + utils.imageByteAt(rgba, at + 1) + ", " + utils.imageByteAt(rgba, at + 2) + ", " + utils.imageByteAt(rgba, at + 3) + ")");
+    }
+}
+
+int main() {
+    Steam steam = new Steam();
+    DEMO_STEAM[0] = steam;
+    if (steam.init() == false) {
+        printline("Steam unavailable: " + steam.errorText());
+        printline("(the game would keep running without Steam)");
+        steam.destroy();
+        return 0;
+    }
+    demoWire(steam);
+    steam.friends().setRichPresence("status", "Touring steam_api.qs");
+    demoIdentity(steam);
+    demoFriends(steam);
+    demoStats(steam);
+    demoAvatar(steam);
+    if (demoFlag("--achieve")) { demoAchievement(steam); }
+    if (demoFlag("--lobby")) { demoLobby(steam); }
+    if (demoFlag("--overlay")) {
+        printline("overlay       : activating Friends");
+        steam.friends().activateOverlay("Friends");
+    }
+    int ms = demoIntArg("--seconds", 3) * 1000;
+    demoWaitFor(11, ms);
+    printline("callbacks     : " + steam.callbacks().callbackCount() + " drained, last id " + steam.callbacks().lastCallbackID());
+    steam.shutdown();
+    steam.destroy();
+    printline("shut down");
+    return 0;
+}

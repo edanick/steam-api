@@ -1,0 +1,16 @@
+{
+    name: "steam_demo",
+    version: "0.1.0",
+    description: "steam_api.qs feature tour: presence, overlay, stats, achievements, lobby, friends, avatar",
+    author: "Silver",
+    copyright: "Copyright 2026 Silver",
+    entry: "src/demo.sr",
+    sources: [ "src" ],
+    output: "build/steam_demo.exe",
+    type: "console",
+    imports: [ "../../build/steam_api.qs" ],
+    nativeModules: [
+        { module: "steam", windows: "steam_api64.dll", linux: "libsteam_api.so" },
+        { module: "steamlibc", windows: "ucrtbase.dll", linux: "libc.so.6" }
+    ]
+}

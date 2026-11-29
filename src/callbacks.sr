@@ -1,0 +1,310 @@
+mod export steam_api;
+
+// callbacks.sr -- SteamCallbacks (the generic event registry) plus everything
+// the manual-dispatch pump shares: callback ids, the handle box, the
+// CallbackMsg_t decode, and the byte/string helpers every facade uses.
+//
+// Callback ids are k_iCallback values from the SDK 1.65 headers
+// (references/STEAM_API.md S3). Payload layouts differ between Windows
+// (pack 8) and Linux (pack 4) only for LobbyCreated_t and the trailing
+// padding of a few structs; the decoders pick by payload size, never by OS.
+
+int STEAM_CB_PERSONA_STATE_CHANGE = 304;
+int STEAM_CB_OVERLAY_ACTIVATED = 331;
+int STEAM_CB_LOBBY_JOIN_REQUESTED = 333;
+int STEAM_CB_AVATAR_LOADED = 334;
+int STEAM_CB_LOBBY_INVITE = 503;
+int STEAM_CB_LOBBY_ENTER = 504;
+int STEAM_CB_LOBBY_DATA_UPDATE = 505;
+int STEAM_CB_LOBBY_CHAT_UPDATE = 506;
+int STEAM_CB_LOBBY_CHAT_MSG = 507;
+int STEAM_CB_LOBBY_CREATED = 513;
+int STEAM_CB_CALL_COMPLETED = 703;
+int STEAM_CB_STEAM_SHUTDOWN = 704;
+int STEAM_CB_STATS_RECEIVED = 1101;
+int STEAM_CB_STATS_STORED = 1102;
+int STEAM_CB_ACHIEVEMENT_STORED = 1103;
+
+int STEAM_RESULT_OK = 1;
+
+// Hard cap on callbacks drained per pump() (SPEC S8): a pathological queue
+// cannot wedge the frame; the rest wait for the next pump.
+int STEAM_PUMP_CAP = 64;
+
+// Payload buffer: 48 slots = 384 bytes. The largest decoded payload is
+// GameRichPresenceJoinRequested_t (264 bytes); copies stop one slot short
+// of the end so the buffer is always oversized (SPEC S2).
+int STEAM_PAYLOAD_SLOTS = 48;
+int STEAM_PAYLOAD_MAX = 376;
+
+// The handle box (globals are read-only, their elements are not). Slots:
+// 0 ready, 1 pipe, 2 ISteamUser, 3 ISteamFriends, 4 ISteamUtils,
+// 5 ISteamUserStats, 6 ISteamMatchmaking, 7 ISteamApps, 8 HSteamUser,
+// 9 manual dispatch initialised (once per process).
+int[] STEAM_HANDLES = new int[16];
+int STEAM_SLOT_READY = 0;
+int STEAM_SLOT_PIPE = 1;
+int STEAM_SLOT_USER = 2;
+int STEAM_SLOT_FRIENDS = 3;
+int STEAM_SLOT_UTILS = 4;
+int STEAM_SLOT_STATS = 5;
+int STEAM_SLOT_MATCH = 6;
+int STEAM_SLOT_APPS = 7;
+int STEAM_SLOT_HUSER = 8;
+int STEAM_SLOT_DISPATCH = 9;
+
+bool steamReady() {
+    return STEAM_HANDLES[STEAM_SLOT_READY] == 1;
+}
+
+int steamIface(int slot) {
+    if (STEAM_HANDLES[STEAM_SLOT_READY] != 1) { return 0; }
+    return STEAM_HANDLES[slot];
+}
+
+// ---- native result normalisation (SPEC S11.4) ----
+
+// C++ bool results only define the low byte.
+bool steamBool(int v) {
+    return (v & 0xFF) != 0;
+}
+
+// int32 results arrive zero-extended.
+int steamI32(int v) {
+    int x = v & 0xFFFFFFFF;
+    if (x > 0x7FFFFFFF) { return x - 4294967296; }
+    return x;
+}
+
+int steamU32(int v) {
+    return v & 0xFFFFFFFF;
+}
+
+// A const char* owned by Steam, copied into a Silver string.
+string steamStr(int p) {
+    if (p == 0) { return ""; }
+    string s = p;
+    string c = "" + s;
+    return c;
+}
+
+// ---- byte-offset readers over an int[] struct buffer ----
+
+int steamU8At(int[] buf, int off) {
+    return (buf[off / 8] >> ((off % 8) * 8)) & 0xFF;
+}
+
+int steamU32At(int[] buf, int off) {
+    if (off % 8 == 0) { return buf[off / 8] & 0xFFFFFFFF; }
+    if (off % 8 == 4) { return (buf[off / 8] >> 32) & 0xFFFFFFFF; }
+    int v = 0;
+    for (int i = 0; i < 4; i++) {
+        v = v | (steamU8At(buf, off + i) << (i * 8));
+    }
+    return v;
+}
+
+int steamI32At(int[] buf, int off) {
+    return steamI32(steamU32At(buf, off));
+}
+
+int steamU64At(int[] buf, int off) {
+    if (off % 8 == 0) { return buf[off / 8]; }
+    return steamU32At(buf, off) | (steamU32At(buf, off + 4) << 32);
+}
+
+// One NUL-terminated C string at byte offset off (at most maxLen bytes).
+string steamCStrAt(int[] buf, int off, int maxLen) {
+    string r = "";
+    for (int i = 0; i < maxLen; i++) {
+        int b = steamU8At(buf, off + i);
+        if (b == 0) { break; }
+        r += char(b);
+    }
+    return r;
+}
+
+// Little-endian byte writers, used by Steam.simulateCallback payload builders.
+void steamPutU32(int[] buf, int off, int v) {
+    for (int i = 0; i < 4; i++) {
+        int at = off + i;
+        int sh = (at % 8) * 8;
+        int b = (v >> (i * 8)) & 0xFF;
+        buf[at / 8] = (buf[at / 8] & ~(0xFF << sh)) | (b << sh);
+    }
+}
+
+void steamPutU64(int[] buf, int off, int v) {
+    steamPutU32(buf, off, v & 0xFFFFFFFF);
+    steamPutU32(buf, off + 4, (v >> 32) & 0xFFFFFFFF);
+}
+
+void steamZero(int[] buf, int slots) {
+    for (int i = 0; i < slots; i++) {
+        buf[i] = 0;
+    }
+}
+
+// Copy `bytes` bytes out of Steam's memory into buf (capped to the
+// oversized payload area). Returns the bytes actually copied.
+int steamCopyIn(int[] buf, int src, int bytes) {
+    if (src == 0) { return 0; }
+    if (bytes <= 0) { return 0; }
+    int n = bytes;
+    if (n > STEAM_PAYLOAD_MAX) { n = STEAM_PAYLOAD_MAX; }
+    steamMemcpy(buf, src, n);
+    return n;
+}
+
+// IEEE-754 single bits (a float* out-param) to millionths, rounded toward
+// zero. Pure integer/double locals: double RESULTS are never returned.
+int steamFloatMillionths(int bits) {
+    int b = bits & 0xFFFFFFFF;
+    int sign = (b >> 31) & 1;
+    int ex = (b >> 23) & 0xFF;
+    int man = b & 0x7FFFFF;
+    if (ex == 0 && man == 0) { return 0; }
+    if (ex == 255) { return 0; }
+    if (ex != 0) { man = man | 0x800000; } else { ex = 1; }
+    double v = man;
+    int e = ex - 150;
+    for (int i = 0; i < e; i++) { v = v * 2.0; }
+    for (int i = 0; i < 0 - e; i++) { v = v / 2.0; }
+    double scaled = v * 1000000.0;
+    int r = int(scaled);
+    if (sign == 1) { return 0 - r; }
+    return r;
+}
+
+// True for every callback id some facade decodes; others are counted only.
+bool steamCbWanted(int id) {
+    if (id == STEAM_CB_PERSONA_STATE_CHANGE) { return true; }
+    if (id == STEAM_CB_OVERLAY_ACTIVATED) { return true; }
+    if (id == STEAM_CB_LOBBY_JOIN_REQUESTED) { return true; }
+    if (id == STEAM_CB_AVATAR_LOADED) { return true; }
+    if (id == STEAM_CB_LOBBY_INVITE) { return true; }
+    if (id == STEAM_CB_LOBBY_ENTER) { return true; }
+    if (id == STEAM_CB_LOBBY_CHAT_UPDATE) { return true; }
+    if (id == STEAM_CB_LOBBY_CHAT_MSG) { return true; }
+    if (id == STEAM_CB_LOBBY_CREATED) { return true; }
+    if (id == STEAM_CB_STEAM_SHUTDOWN) { return true; }
+    if (id == STEAM_CB_STATS_RECEIVED) { return true; }
+    if (id == STEAM_CB_STATS_STORED) { return true; }
+    if (id == STEAM_CB_ACHIEVEMENT_STORED) { return true; }
+    return false;
+}
+
+// CallbackMsg_t (same offsets on both packings): m_hSteamUser i32 @0,
+// m_iCallback i32 @4, m_pubParam ptr @8, m_cubParam i32 @16; 24 bytes.
+int STEAM_MSG_SLOTS = 4;
+
+int steamMsgID(int[] msg) {
+    return steamI32At(msg, 4);
+}
+
+int steamMsgParam(int[] msg) {
+    return steamU64At(msg, 8);
+}
+
+int steamMsgSize(int[] msg) {
+    return steamI32At(msg, 16);
+}
+
+// The generic registry: one handler per cross-facade event. Facade-level
+// handlers (SteamLobby.onLobbyInvite, ...) fire as well; both read state.
+class SteamCallbacks {
+    private void () hInvite;
+    private void () hOverlay;
+    private void () hAchieve;
+    private void () hStored;
+    private void () hShutdown;
+    private bool hasInvite;
+    private bool hasOverlay;
+    private bool hasAchieve;
+    private bool hasStored;
+    private bool hasShutdown;
+    private int seen;
+    private int lastID;
+    private bool down;
+
+    construct() {
+        this.seen = 0;
+        this.lastID = 0;
+        this.down = false;
+        this.hasInvite = false;
+        this.hasOverlay = false;
+        this.hasAchieve = false;
+        this.hasStored = false;
+        this.hasShutdown = false;
+    }
+
+    public void onLobbyInvite(void () handler) {
+        this.hInvite = handler;
+        this.hasInvite = true;
+    }
+
+    public void onOverlayActive(void () handler) {
+        this.hOverlay = handler;
+        this.hasOverlay = true;
+    }
+
+    public void onAchievementUnlocked(void () handler) {
+        this.hAchieve = handler;
+        this.hasAchieve = true;
+    }
+
+    public void onStatsStored(void () handler) {
+        this.hStored = handler;
+        this.hasStored = true;
+    }
+
+    public void onSteamShutdown(void () handler) {
+        this.hShutdown = handler;
+        this.hasShutdown = true;
+    }
+
+    // Every callback the pump drained, decoded or not.
+    public int callbackCount() { return this.seen; }
+    public int lastCallbackID() { return this.lastID; }
+
+    // True once Steam itself announced shutdown (SteamShutdown_t).
+    public bool steamShuttingDown() { return this.down; }
+
+    // Pump side: record one drained callback.
+    public void noteCallback(int callbackID) {
+        this.seen++;
+        this.lastID = callbackID;
+    }
+
+    // Pump side: fire the generic handler for one decoded callback.
+    public void fireFor(int callbackID, bool achievementUnlocked) {
+        if (callbackID == STEAM_CB_LOBBY_INVITE || callbackID == STEAM_CB_LOBBY_JOIN_REQUESTED) {
+            if (this.hasInvite) { this.hInvite(); }
+            return;
+        }
+        if (callbackID == STEAM_CB_OVERLAY_ACTIVATED) {
+            if (this.hasOverlay) { this.hOverlay(); }
+            return;
+        }
+        if (callbackID == STEAM_CB_ACHIEVEMENT_STORED) {
+            if (achievementUnlocked && this.hasAchieve) { this.hAchieve(); }
+            return;
+        }
+        if (callbackID == STEAM_CB_STATS_STORED) {
+            if (this.hasStored) { this.hStored(); }
+            return;
+        }
+        if (callbackID == STEAM_CB_STEAM_SHUTDOWN) {
+            this.down = true;
+            if (this.hasShutdown) { this.hShutdown(); }
+        }
+    }
+
+    public void destroy() {
+        this.hasInvite = false;
+        this.hasOverlay = false;
+        this.hasAchieve = false;
+        this.hasStored = false;
+        this.hasShutdown = false;
+    }
+}

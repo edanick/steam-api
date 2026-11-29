@@ -1,0 +1,245 @@
+mod export steam_api;
+
+// steam.sr -- Steam: SDK lifecycle, the manual-dispatch pump, and the
+// sub-facades (SPEC S7).
+//
+// init(): SteamAPI_InitFlat (the flat export; SteamAPI_Init is a header
+// inline since SDK 1.58, SPEC S11.6) -> SteamAPI_ManualDispatch_Init once ->
+// pipe + interface accessors. Any failure leaves init() false with
+// errorText() naming the cause; the game keeps running without Steam.
+//
+// pump(): ManualDispatch_RunFrame once, then GetNextCallback until empty or
+// STEAM_PUMP_CAP. Decoded callbacks are copied out of Steam's memory
+// (steamlibc memcpy) and routed to the facade that owns them, then the
+// generic SteamCallbacks handler fires. SteamAPICallCompleted_t is resolved
+// with GetAPICallResult, which copies the result into our buffer directly.
+// FreeLastCallback follows every GetNextCallback that returned true.
+
+int STEAM_INIT_OK = 0;
+int STEAM_INIT_FAILED = 1;
+int STEAM_INIT_NO_CLIENT = 2;
+int STEAM_INIT_VERSION = 3;
+int STEAM_INIT_NO_INTERFACE = 100;
+
+string steamInitResultText(int code) {
+    if (code == STEAM_INIT_OK) { return "ok"; }
+    if (code == STEAM_INIT_NO_CLIENT) { return "no Steam client (is Steam running and logged in?)"; }
+    if (code == STEAM_INIT_VERSION) { return "Steam client is out of date"; }
+    if (code == STEAM_INIT_NO_INTERFACE) { return "Steam interface unavailable"; }
+    return "Steam init failed";
+}
+
+class Steam {
+    private bool up;
+    private int code;
+    private string err;
+    private int[] msg;
+    private int[] pay;
+    private int[] failed;
+    private SteamUser usr;
+    private SteamFriends fr;
+    private SteamStats st;
+    private SteamLobby lob;
+    private SteamUtils ut;
+    private SteamCallbacks cbs;
+
+    construct() {
+        this.up = false;
+        this.code = -1;
+        this.err = "not initialised";
+        this.msg = new int[STEAM_MSG_SLOTS + 1];
+        this.pay = new int[STEAM_PAYLOAD_SLOTS];
+        this.failed = new int[2];
+        this.usr = new SteamUser();
+        this.fr = new SteamFriends();
+        this.st = new SteamStats();
+        this.lob = new SteamLobby();
+        this.ut = new SteamUtils();
+        this.cbs = new SteamCallbacks();
+    }
+
+    // False when Steam is not running, there is no app id (steam_appid.txt
+    // next to the executable, or a Steam launch), or the user does not own
+    // the app. errorText() then says why.
+    public bool init() {
+        if (this.up) { return true; }
+        int[] ebuf = new int[129];
+        int rc = steamI32(SteamAPI_InitFlat(ebuf));
+        if (rc != STEAM_INIT_OK) {
+            this.code = rc;
+            string detail = steamCStrAt(ebuf, 0, 1024);
+            this.err = steamInitResultText(rc);
+            if (detail != "") { this.err = this.err + ": " + detail; }
+            return false;
+        }
+        if (STEAM_HANDLES[STEAM_SLOT_DISPATCH] == 0) {
+            SteamAPI_ManualDispatch_Init();
+            STEAM_HANDLES[STEAM_SLOT_DISPATCH] = 1;
+        }
+        STEAM_HANDLES[STEAM_SLOT_PIPE] = steamI32(SteamAPI_GetHSteamPipe());
+        STEAM_HANDLES[STEAM_SLOT_HUSER] = steamI32(SteamAPI_GetHSteamUser());
+        STEAM_HANDLES[STEAM_SLOT_USER] = SteamAPI_SteamUser_v023();
+        STEAM_HANDLES[STEAM_SLOT_FRIENDS] = SteamAPI_SteamFriends_v018();
+        STEAM_HANDLES[STEAM_SLOT_UTILS] = SteamAPI_SteamUtils_v011();
+        STEAM_HANDLES[STEAM_SLOT_STATS] = SteamAPI_SteamUserStats_v013();
+        STEAM_HANDLES[STEAM_SLOT_MATCH] = SteamAPI_SteamMatchmaking_v009();
+        STEAM_HANDLES[STEAM_SLOT_APPS] = SteamAPI_SteamApps_v009();
+        string missing = "";
+        if (STEAM_HANDLES[STEAM_SLOT_PIPE] == 0) { missing = "pipe"; }
+        if (STEAM_HANDLES[STEAM_SLOT_USER] == 0) { missing = "SteamUser023"; }
+        if (STEAM_HANDLES[STEAM_SLOT_FRIENDS] == 0) { missing = "SteamFriends018"; }
+        if (STEAM_HANDLES[STEAM_SLOT_UTILS] == 0) { missing = "SteamUtils011"; }
+        if (STEAM_HANDLES[STEAM_SLOT_STATS] == 0) { missing = "SteamUserStats013"; }
+        if (STEAM_HANDLES[STEAM_SLOT_MATCH] == 0) { missing = "SteamMatchMaking009"; }
+        if (STEAM_HANDLES[STEAM_SLOT_APPS] == 0) { missing = "SteamApps009"; }
+        if (missing != "") {
+            SteamAPI_Shutdown();
+            steamZero(STEAM_HANDLES, 9);
+            this.code = STEAM_INIT_NO_INTERFACE;
+            this.err = steamInitResultText(STEAM_INIT_NO_INTERFACE) + ": " + missing;
+            return false;
+        }
+        STEAM_HANDLES[STEAM_SLOT_READY] = 1;
+        this.up = true;
+        this.code = STEAM_INIT_OK;
+        this.err = "";
+        return true;
+    }
+
+    public bool ready() { return this.up; }
+
+    // ESteamAPIInitResult of the last init() (0 ok, 1 generic, 2 no client,
+    // 3 version mismatch, 100 interface missing; -1 before init()).
+    public int initCode() { return this.code; }
+
+    public string errorText() { return this.err; }
+
+    // Works before init(): is a Steam client process running?
+    public bool isSteamRunning() {
+        return steamBool(SteamAPI_IsSteamRunning());
+    }
+
+    // Call before init() in shipped builds: true means Steam is relaunching
+    // the game through itself, so the caller should exit right away.
+    public bool restartIfNecessary(int appID) {
+        if (appID <= 0) { return false; }
+        return steamBool(SteamAPI_RestartAppIfNecessary(appID & 0xFFFFFFFF));
+    }
+
+    public int appID() { return this.ut.appID(); }
+
+    public bool subscribed() {
+        int a = steamIface(STEAM_SLOT_APPS);
+        if (a == 0) { return false; }
+        return steamBool(SteamAPI_ISteamApps_BIsSubscribed(a));
+    }
+
+    // Steam's UI language for this game ("english", "german", ...).
+    public string gameLanguage() {
+        int a = steamIface(STEAM_SLOT_APPS);
+        if (a == 0) { return ""; }
+        return steamStr(SteamAPI_ISteamApps_GetCurrentGameLanguage(a));
+    }
+
+    // Drain pending callbacks; call once per frame.
+    public void pump() {
+        if (this.up == false) { return; }
+        int pipe = STEAM_HANDLES[STEAM_SLOT_PIPE];
+        SteamAPI_ManualDispatch_RunFrame(pipe);
+        for (int i = 0; i < STEAM_PUMP_CAP; i++) {
+            steamZero(this.msg, STEAM_MSG_SLOTS + 1);
+            if (steamBool(SteamAPI_ManualDispatch_GetNextCallback(pipe, this.msg)) == false) { return; }
+            int id = steamMsgID(this.msg);
+            this.cbs.noteCallback(id);
+            if (id == STEAM_CB_CALL_COMPLETED) {
+                this.resolveCall(pipe);
+            } else if (steamCbWanted(id)) {
+                steamZero(this.pay, STEAM_PAYLOAD_SLOTS);
+                int n = steamCopyIn(this.pay, steamMsgParam(this.msg), steamMsgSize(this.msg));
+                this.route(id, this.pay, n);
+            }
+            // A handler may have shut Steam down: the pipe is gone then.
+            if (this.up == false) { return; }
+            SteamAPI_ManualDispatch_FreeLastCallback(pipe);
+        }
+    }
+
+    // SteamAPICallCompleted_t: m_hAsyncCall u64 @0, m_iCallback i32 @8,
+    // m_cubParam u32 @12. The result struct is fetched straight into pay.
+    private void resolveCall(int pipe) {
+        int[] head = new int[3];
+        if (steamCopyIn(head, steamMsgParam(this.msg), 16) < 16) { return; }
+        int call = steamU64At(head, 0);
+        int id = steamI32At(head, 8);
+        int size = steamU32At(head, 12);
+        if (steamCbWanted(id) == false) { return; }
+        if (size <= 0 || size > STEAM_PAYLOAD_MAX) { return; }
+        steamZero(this.pay, STEAM_PAYLOAD_SLOTS);
+        steamZero(this.failed, 2);
+        bool ok = steamBool(SteamAPI_ManualDispatch_GetAPICallResult(pipe, call, this.pay, size, id, this.failed));
+        if (ok == false) { return; }
+        if ((this.failed[0] & 0xFF) != 0) { return; }
+        this.route(id, this.pay, size);
+    }
+
+    private void route(int callbackID, int[] payload, int payloadBytes) {
+        bool unlocked = false;
+        if (callbackID == STEAM_CB_OVERLAY_ACTIVATED || callbackID == STEAM_CB_PERSONA_STATE_CHANGE || callbackID == STEAM_CB_AVATAR_LOADED) {
+            this.fr.dispatch(callbackID, payload, payloadBytes);
+        }
+        if (callbackID == STEAM_CB_STATS_RECEIVED || callbackID == STEAM_CB_STATS_STORED || callbackID == STEAM_CB_ACHIEVEMENT_STORED) {
+            unlocked = this.st.dispatch(callbackID, payload, payloadBytes);
+        }
+        if (callbackID >= STEAM_CB_LOBBY_INVITE && callbackID <= STEAM_CB_LOBBY_CREATED) {
+            this.lob.dispatch(callbackID, payload, payloadBytes);
+        }
+        if (callbackID == STEAM_CB_LOBBY_JOIN_REQUESTED) {
+            this.lob.dispatch(callbackID, payload, payloadBytes);
+        }
+        this.cbs.fireFor(callbackID, unlocked);
+    }
+
+    // Offline test hook: run one callback payload through the same decode +
+    // handler path the pump uses, without Steam. payloadBytes is the C
+    // struct size (it selects the Windows / Linux layout where they differ).
+    public void simulateCallback(int callbackID, int[] payload, int payloadBytes) {
+        if (payload == null) { return; }
+        if (payloadBytes < 0) { payloadBytes = 0; }
+        if (payloadBytes > payload.length * 8) { payloadBytes = payload.length * 8; }
+        this.cbs.noteCallback(callbackID);
+        if (steamCbWanted(callbackID) == false) { return; }
+        this.route(callbackID, payload, payloadBytes);
+    }
+
+    // Clears rich presence, leaves the lobby, cancels the auth ticket, then
+    // SteamAPI_Shutdown. Returns false when Steam was not running here.
+    public bool shutdown() {
+        if (this.up == false) { return false; }
+        this.fr.clearRichPresence();
+        this.lob.leave();
+        this.usr.cancelAuthTicket();
+        STEAM_HANDLES[STEAM_SLOT_READY] = 0;
+        SteamAPI_Shutdown();
+        steamZero(STEAM_HANDLES, 9);
+        this.up = false;
+        this.err = "shut down";
+        return true;
+    }
+
+    public void destroy() {
+        this.shutdown();
+        this.usr.destroy();
+        this.fr.destroy();
+        this.st.destroy();
+        this.lob.destroy();
+        this.ut.destroy();
+        this.cbs.destroy();
+    }
+
+    public SteamUser user() { return this.usr; }
+    public SteamFriends friends() { return this.fr; }
+    public SteamStats stats() { return this.st; }
+    public SteamLobby lobby() { return this.lob; }
+    public SteamUtils utils() { return this.ut; }
+    public SteamCallbacks callbacks() { return this.cbs; }
+}

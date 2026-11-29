@@ -1,0 +1,83 @@
+mod export steam_api;
+
+// steam_api.sr -- facade of the steam_api module: module declaration, every
+// flat Steamworks grant, the steamlibc memory helpers, and the FFI notes.
+// No logic lives here (SPEC S9).
+
+import { SteamAPI_InitFlat, SteamAPI_Shutdown, SteamAPI_IsSteamRunning } from steam;
+import { SteamAPI_RestartAppIfNecessary, SteamAPI_GetHSteamPipe, SteamAPI_GetHSteamUser } from steam;
+import { SteamAPI_ManualDispatch_Init, SteamAPI_ManualDispatch_RunFrame } from steam;
+import { SteamAPI_ManualDispatch_GetNextCallback, SteamAPI_ManualDispatch_FreeLastCallback } from steam;
+import { SteamAPI_ManualDispatch_GetAPICallResult } from steam;
+import { SteamAPI_SteamUser_v023, SteamAPI_SteamFriends_v018, SteamAPI_SteamUtils_v011 } from steam;
+import { SteamAPI_SteamUserStats_v013, SteamAPI_SteamMatchmaking_v009, SteamAPI_SteamApps_v009 } from steam;
+import { SteamAPI_ISteamUser_BLoggedOn, SteamAPI_ISteamUser_GetSteamID } from steam;
+import { SteamAPI_ISteamUser_GetPlayerSteamLevel, SteamAPI_ISteamUser_GetUserDataFolder } from steam;
+import { SteamAPI_ISteamUser_GetAuthSessionTicket, SteamAPI_ISteamUser_CancelAuthTicket } from steam;
+import { SteamAPI_ISteamFriends_GetPersonaName, SteamAPI_ISteamFriends_GetFriendCount } from steam;
+import { SteamAPI_ISteamFriends_GetFriendByIndex, SteamAPI_ISteamFriends_GetFriendPersonaName } from steam;
+import { SteamAPI_ISteamFriends_GetFriendPersonaState, SteamAPI_ISteamFriends_GetFriendGamePlayed } from steam;
+import { SteamAPI_ISteamFriends_GetFriendRichPresence, SteamAPI_ISteamFriends_SetRichPresence } from steam;
+import { SteamAPI_ISteamFriends_ClearRichPresence, SteamAPI_ISteamFriends_ActivateGameOverlay } from steam;
+import { SteamAPI_ISteamFriends_ActivateGameOverlayInviteDialog, SteamAPI_ISteamFriends_InviteUserToGame } from steam;
+import { SteamAPI_ISteamFriends_GetSmallFriendAvatar, SteamAPI_ISteamFriends_GetMediumFriendAvatar } from steam;
+import { SteamAPI_ISteamFriends_GetLargeFriendAvatar, SteamAPI_ISteamFriends_RequestUserInformation } from steam;
+import { SteamAPI_ISteamUtils_GetAppID, SteamAPI_ISteamUtils_GetSecondsSinceAppActive } from steam;
+import { SteamAPI_ISteamUtils_IsOverlayEnabled, SteamAPI_ISteamUtils_IsSteamInBigPictureMode } from steam;
+import { SteamAPI_ISteamUtils_GetImageSize, SteamAPI_ISteamUtils_GetImageRGBA } from steam;
+import { SteamAPI_ISteamUserStats_GetStatInt32, SteamAPI_ISteamUserStats_SetStatInt32 } from steam;
+import { SteamAPI_ISteamUserStats_GetStatFloat } from steam;
+import { SteamAPI_ISteamUserStats_GetAchievement, SteamAPI_ISteamUserStats_SetAchievement } from steam;
+import { SteamAPI_ISteamUserStats_ClearAchievement, SteamAPI_ISteamUserStats_StoreStats } from steam;
+import { SteamAPI_ISteamUserStats_GetAchievementDisplayAttribute, SteamAPI_ISteamUserStats_RequestUserStats } from steam;
+import { SteamAPI_ISteamUserStats_GetNumAchievements, SteamAPI_ISteamUserStats_GetAchievementName } from steam;
+import { SteamAPI_ISteamMatchmaking_CreateLobby, SteamAPI_ISteamMatchmaking_JoinLobby } from steam;
+import { SteamAPI_ISteamMatchmaking_LeaveLobby, SteamAPI_ISteamMatchmaking_InviteUserToLobby } from steam;
+import { SteamAPI_ISteamMatchmaking_GetNumLobbyMembers, SteamAPI_ISteamMatchmaking_GetLobbyMemberByIndex } from steam;
+import { SteamAPI_ISteamMatchmaking_GetLobbyData, SteamAPI_ISteamMatchmaking_SetLobbyData } from steam;
+import { SteamAPI_ISteamMatchmaking_GetLobbyMemberData, SteamAPI_ISteamMatchmaking_SetLobbyMemberData } from steam;
+import { SteamAPI_ISteamMatchmaking_SendLobbyChatMsg, SteamAPI_ISteamMatchmaking_GetLobbyChatEntry } from steam;
+import { SteamAPI_ISteamMatchmaking_GetLobbyOwner } from steam;
+import { SteamAPI_ISteamApps_BIsSubscribed, SteamAPI_ISteamApps_GetCurrentGameLanguage } from steam;
+
+// steamlibc: the ONE C-runtime helper (memcpy, read-only copy out of Steam's
+// memory). Grants are aliased because silverc's fixed msvcrt table claims the
+// bare names `memcpy`/`memset` and rejects them from a custom module; only
+// the win32./linux.-prefixed forms accept `X as Y` (SPEC S11.10). Both lines
+// are unconditional (no #on regions in a bundle): each target registers its
+// own prefix and the alias resolves to the steamlibc file for that target.
+// The linux.libc grant is a compiler workaround: on LINUX targets silverc
+// 0.7.9 records the alias but only permits the call when libc.so.6|memcpy is
+// also granted (Windows needs no such line). Same library file, no new link.
+import { memcpy as steamMemcpy } from win32.steamlibc;
+import { memcpy as steamMemcpy } from linux.steamlibc;
+import { memcpy } from linux.libc;
+
+// DOCS -- Steamworks SDK 1.65 flat C API, bound by exact export spelling
+// (references/STEAM_API.md is the transcription; never guess a name).
+//
+// One bare grant line serves both targets: steam_api.srp maps `steam` to
+// steam_api64.dll on Windows and libsteam_api.so on Linux (DOCS/254).
+//
+// FFI rules this module relies on (probed, SPEC S11):
+// - Silver int is 8 bytes: SteamIDs, SteamAPICall_t and interface pointers
+//   travel as int. Native i32 results arrive zero-extended (steamI32),
+//   uint32 results are masked (& 0xFFFFFFFF), and C++ bool results only
+//   define the low byte (steamBool masks & 0xFF).
+// - int[] passes as a pointer to its qword data: out-params and C structs.
+//   Sub-64-bit fields pack little-endian inside the slots; read them with
+//   steamU8/steamU32/steamU64 at a BYTE offset.
+// - A returned const char* assigned to a string reads in place; steamStr
+//   copies it ("" + s) before Steam reuses the buffer.
+// - float/double arguments are NOT placed in XMM registers and double
+//   results are read from RAX, so SetStatFloat cannot be called; float
+//   stats are read through the float* out-param and decoded by hand.
+// - Callbacks use manual dispatch only (SPEC S11.2). SteamAPI_RunCallbacks
+//   is never bound.
+//
+// Layout of the module (one file per facade; every file declares
+// `mod export steam_api`, so consumers write `import * from steam_api;`):
+//   steam_api.sr (this facade) -- callbacks.sr (ids, CallbackMsg_t decode,
+//   memory helpers, SteamCallbacks) -- steam.sr (Steam lifecycle + pump) --
+//   user.sr (SteamUser + SteamID decode) -- friends.sr (SteamFriends) --
+//   stats.sr (SteamStats) -- lobby.sr (SteamLobby) -- utils.sr (SteamUtils)

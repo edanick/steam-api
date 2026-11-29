@@ -1,0 +1,340 @@
+// test.sr -- headless checks for steam_api.qs (SPEC S9 verification).
+//
+// Run with steam_api64.dll next to the executable and NO steam_appid.txt:
+// init() must fail cleanly, every facade must stay inert, and the decode +
+// handler paths are driven through Steam.simulateCallback with payloads
+// laid out exactly like the SDK structs (both Windows and Linux packings).
+// Exit code = number of failed checks.
+
+import * from steam_api;
+
+// Handlers cannot capture locals, so hit counters live in a global box:
+// 0 friends overlay, 1 generic overlay, 2 created, 3 entered, 4 lobby
+// invite, 5 generic invite, 6 chat, 7 joined, 8 left, 9 achievement,
+// 10 generic achievement, 11 stored, 12 generic stored, 13 received,
+// 14 shutdown, 15 persona, 16 avatar.
+int[] HITS = new int[24];
+int[] TALLY = new int[2];
+
+void check(string name, bool ok) {
+    if (ok) {
+        TALLY[0] = TALLY[0] + 1;
+        printline("PASS " + name);
+    } else {
+        TALLY[1] = TALLY[1] + 1;
+        printline("FAIL " + name);
+    }
+}
+
+void checkInt(string name, int got, int want) {
+    check(name + " (got " + got + ", want " + want + ")", got == want);
+}
+
+void checkStr(string name, string got, string want) {
+    check(name + " (got '" + got + "', want '" + want + "')", got == want);
+}
+
+void degradePath(Steam steam) {
+    check("ready() false before init", steam.ready() == false);
+    checkInt("initCode -1 before init", steam.initCode(), -1);
+    bool ok = steam.init();
+    check("init() false without app id", ok == false);
+    check("ready() false after failed init", steam.ready() == false);
+    check("initCode non-zero", steam.initCode() != 0);
+    check("errorText set", steam.errorText() != "");
+    printline("  errorText: " + steam.errorText());
+    if (steam.isSteamRunning()) {
+        printline("  isSteamRunning: yes");
+    } else {
+        printline("  isSteamRunning: no");
+    }
+    check("second init() still false", steam.init() == false);
+    checkInt("appID 0", steam.appID(), 0);
+    check("subscribed false", steam.subscribed() == false);
+    checkStr("gameLanguage empty", steam.gameLanguage(), "");
+    steam.pump();
+    checkInt("pump is a no-op", steam.callbacks().callbackCount(), 0);
+
+    SteamUser user = steam.user();
+    checkInt("user.steamID 0", user.steamID(), 0);
+    checkStr("user.personaName empty", user.personaName(), "");
+    checkStr("user.accountType invalid", user.accountType(), "invalid");
+    checkInt("user.playerLevel 0", user.playerLevel(), 0);
+    checkStr("user.userDataFolder empty", user.userDataFolder(), "");
+    checkInt("user.authTicket 0", user.authTicket(), 0);
+    check("user.loggedOn false", user.loggedOn() == false);
+
+    SteamFriends friends = steam.friends();
+    checkInt("friends.friendCount 0", friends.friendCount(), 0);
+    checkInt("friends.friendIDAt 0", friends.friendIDAt(0), 0);
+    checkStr("friends.friendNameAt empty", friends.friendNameAt(3), "");
+    checkStr("friends.friendStateAt offline", friends.friendStateAt(0), "offline");
+    checkStr("friends.friendGameAt empty", friends.friendGameAt(0), "");
+    friends.setRichPresence("status", "Testing");
+    friends.clearRichPresence();
+    friends.activateOverlay("Friends");
+    check("friends.overlayActive false", friends.overlayActive() == false);
+    checkInt("friends.avatarHandle 0", friends.avatarHandle(76561197960287930, 2), 0);
+
+    SteamStats stats = steam.stats();
+    check("stats.request false", stats.request() == false);
+    check("stats.requestDone false", stats.requestDone() == false);
+    checkInt("stats.getStatInt 0", stats.getStatInt("NumGames"), 0);
+    check("stats.setStatInt false", stats.setStatInt("NumGames", 3) == false);
+    checkInt("stats.getStatFloatScaled 0", stats.getStatFloatScaled("FeetTraveled"), 0);
+    check("stats.setStatFloatScaled blocked", stats.setStatFloatScaled("FeetTraveled", 1500000) == false);
+    check("stats.errorText names the blocker", stats.errorText() != "");
+    check("stats.setAchievement false", stats.setAchievement("ACH_WIN_ONE_GAME") == false);
+    check("stats.getAchievement false", stats.getAchievement("ACH_WIN_ONE_GAME") == false);
+    check("stats.store false", stats.store() == false);
+    checkInt("stats.achievementCount 0", stats.achievementCount(), 0);
+    checkStr("stats.achievementAttribute empty", stats.achievementAttribute("ACH_WIN_ONE_GAME", "name"), "");
+
+    SteamLobby lobby = steam.lobby();
+    checkInt("lobby.createLobby 0", lobby.createLobby(1, 4), 0);
+    check("lobby.join false", lobby.join(109775241021923456) == false);
+    check("lobby.joined false", lobby.joined() == false);
+    checkInt("lobby.memberCount 0", lobby.memberCount(), 0);
+    check("lobby.sendChat false", lobby.sendChat("hi") == false);
+    check("lobby.inviteUser false", lobby.inviteUser(76561197960287930) == false);
+    lobby.leave();
+
+    SteamUtils utils = steam.utils();
+    checkInt("utils.appID 0", utils.appID(), 0);
+    check("utils.overlayEnabled false", utils.overlayEnabled() == false);
+    int[] w = new int[1];
+    int[] h = new int[1];
+    check("utils.getImageSize false", utils.getImageSize(5, w, h) == false);
+    byte[] rgba = new byte[64];
+    check("utils.getImageRGBA false", utils.getImageRGBA(5, rgba, 64) == false);
+
+    check("shutdown false when never up", steam.shutdown() == false);
+}
+
+void decoders() {
+    int gaben = 76561197960287930;
+    checkInt("accountID of 76561197960287930", steamAccountIDOf(gaben), 22202);
+    checkInt("instance of 76561197960287930", steamInstanceOf(gaben), 1);
+    checkStr("accountType of 76561197960287930", steamAccountTypeOf(gaben), "individual");
+    checkStr("universe of 76561197960287930", steamUniverseOf(gaben), "public");
+    checkStr("universe of a beta id", steamUniverseOf(2 << 56), "beta");
+    checkStr("accountType of a clan id", steamAccountTypeOf(7 << 52), "clan");
+    checkInt("float 1.5 -> millionths", steamFloatMillionths(0x3FC00000), 1500000);
+    checkInt("float -2.25 -> millionths", steamFloatMillionths(0xC0100000), -2250000);
+    checkInt("float 0.1 -> millionths", steamFloatMillionths(0x3DCCCCCD), 100000);
+    checkInt("float 0 -> millionths", steamFloatMillionths(0), 0);
+    checkInt("float 12345.5 -> millionths", steamFloatMillionths(0x4640E600), 12345500000);
+    checkInt("i32 normalise -1", steamI32(0xFFFFFFFF), -1);
+    check("bool masks high garbage", steamBool(0x7F00) == false);
+    check("bool reads low byte", steamBool(0x7F01));
+    int[] b = new int[4];
+    steamPutU32(b, 4, 0xDEADBEEF);
+    checkInt("u32 at odd slot half", steamU32At(b, 4), 0xDEADBEEF);
+    steamPutU64(b, 12, 109775241021923456);
+    checkInt("u64 at unaligned offset 12", steamU64At(b, 12), 109775241021923456);
+    checkInt("u32 untouched below", steamU32At(b, 0), 0);
+}
+
+void wireHandlers(Steam steam) {
+    steam.friends().onOverlayActive((void () { HITS[0] = HITS[0] + 1; }));
+    steam.friends().onFriendStateChange((void () { HITS[15] = HITS[15] + 1; }));
+    steam.friends().onAvatarLoaded((void () { HITS[16] = HITS[16] + 1; }));
+    steam.callbacks().onOverlayActive((void () { HITS[1] = HITS[1] + 1; }));
+    steam.lobby().onLobbyCreated((void () { HITS[2] = HITS[2] + 1; }));
+    steam.lobby().onLobbyEntered((void () { HITS[3] = HITS[3] + 1; }));
+    steam.lobby().onLobbyInvite((void () { HITS[4] = HITS[4] + 1; }));
+    steam.callbacks().onLobbyInvite((void () { HITS[5] = HITS[5] + 1; }));
+    steam.lobby().onChatMessage((void () { HITS[6] = HITS[6] + 1; }));
+    steam.lobby().onMemberJoined((void () { HITS[7] = HITS[7] + 1; }));
+    steam.lobby().onMemberLeft((void () { HITS[8] = HITS[8] + 1; }));
+    steam.stats().onAchievementUnlocked((void () { HITS[9] = HITS[9] + 1; }));
+    steam.callbacks().onAchievementUnlocked((void () { HITS[10] = HITS[10] + 1; }));
+    steam.stats().onStatsStored((void () { HITS[11] = HITS[11] + 1; }));
+    steam.callbacks().onStatsStored((void () { HITS[12] = HITS[12] + 1; }));
+    steam.stats().onStatsReceived((void () { HITS[13] = HITS[13] + 1; }));
+    steam.callbacks().onSteamShutdown((void () { HITS[14] = HITS[14] + 1; }));
+}
+
+void simulated(Steam steam) {
+    int lobbyA = 109775241021923456;
+    int lobbyB = 109775241021999999;
+    int friendA = 76561197960287930;
+    int friendB = 76561198000000001;
+    SteamLobby lobby = steam.lobby();
+
+    // GameOverlayActivated_t: m_bActive u8 @0 (12 bytes).
+    int[] p = new int[48];
+    steamPutU32(p, 0, 1);
+    steam.simulateCallback(331, p, 12);
+    check("overlay on -> overlayActive", steam.friends().overlayActive());
+    checkInt("overlay facade handler", HITS[0], 1);
+    checkInt("overlay generic handler", HITS[1], 1);
+    steamZero(p, 48);
+    steam.simulateCallback(331, p, 12);
+    check("overlay off -> overlayActive false", steam.friends().overlayActive() == false);
+
+    // LobbyCreated_t, Windows packing: m_eResult @0, lobby u64 @8 (16 bytes).
+    steamZero(p, 48);
+    steamPutU32(p, 0, 1);
+    steamPutU64(p, 8, lobbyA);
+    steam.simulateCallback(513, p, 16);
+    checkInt("created (pack 8) -> lobbyID", lobby.lobbyID(), lobbyA);
+    checkInt("created handler", HITS[2], 1);
+    checkInt("created lastResult", lobby.lastResult(), 1);
+    check("created but not yet entered", lobby.joined() == false);
+    steam.simulateCallback(513, p, 16);
+    checkInt("duplicate LobbyCreated_t (broadcast + call result) dropped", HITS[2], 1);
+
+    // LobbyCreated_t, Linux packing: lobby u64 @4 (12 bytes).
+    steamZero(p, 48);
+    steamPutU32(p, 0, 1);
+    steamPutU64(p, 4, lobbyB);
+    steam.simulateCallback(513, p, 12);
+    checkInt("created (pack 4) -> lobbyID", lobby.lobbyID(), lobbyB);
+
+    // LobbyEnter_t: lobby u64 @0, response u32 @16 (24 / 20 bytes).
+    steamZero(p, 48);
+    steamPutU64(p, 0, lobbyA);
+    steamPutU32(p, 16, 1);
+    steam.simulateCallback(504, p, 24);
+    check("entered -> joined", lobby.joined());
+    checkInt("entered -> lobbyID", lobby.lobbyID(), lobbyA);
+    checkInt("entered handler", HITS[3], 1);
+    steam.simulateCallback(504, p, 24);
+    checkInt("duplicate LobbyEnter_t dropped", HITS[3], 1);
+
+    // LobbyChatUpdate_t: lobby @0, changed @8, maker @16, flags u32 @24.
+    steamZero(p, 48);
+    steamPutU64(p, 0, lobbyA);
+    steamPutU64(p, 8, friendB);
+    steamPutU64(p, 16, friendB);
+    steamPutU32(p, 24, 1);
+    steam.simulateCallback(506, p, 32);
+    checkInt("member joined handler", HITS[7], 1);
+    checkInt("member joined id", lobby.lastMemberID(), friendB);
+    steamPutU32(p, 24, 2);
+    steam.simulateCallback(506, p, 28);
+    checkInt("member left handler", HITS[8], 1);
+    steamPutU64(p, 0, lobbyB);
+    steam.simulateCallback(506, p, 32);
+    checkInt("chat update for another lobby ignored", HITS[8], 1);
+
+    // LobbyChatMsg_t: lobby @0, user @8, type u8 @16, chat id u32 @20.
+    steamZero(p, 48);
+    steamPutU64(p, 0, lobbyA);
+    steamPutU64(p, 8, friendB);
+    steamPutU32(p, 16, 1);
+    steamPutU32(p, 20, 7);
+    steam.simulateCallback(507, p, 24);
+    checkInt("chat handler", HITS[6], 1);
+    checkInt("chatCount 1", lobby.chatCount(), 1);
+    checkInt("chatSenderAt 0", lobby.chatSenderAt(0), friendB);
+    checkStr("chatAt out of range", lobby.chatAt(5), "");
+
+    // LobbyInvite_t: user @0, lobby @8, game @16 (24 bytes).
+    steamZero(p, 48);
+    steamPutU64(p, 0, friendA);
+    steamPutU64(p, 8, lobbyB);
+    steam.simulateCallback(503, p, 24);
+    checkInt("invite lobby", lobby.inviteLobbyID(), lobbyB);
+    checkInt("invite from", lobby.inviteFromID(), friendA);
+    check("invite not accepted", lobby.inviteAccepted() == false);
+    checkInt("invite facade handler", HITS[4], 1);
+    checkInt("invite generic handler", HITS[5], 1);
+
+    // GameLobbyJoinRequested_t: lobby @0, friend @8 (16 bytes).
+    steamZero(p, 48);
+    steamPutU64(p, 0, lobbyA);
+    steamPutU64(p, 8, friendB);
+    steam.simulateCallback(333, p, 16);
+    checkInt("join request lobby", lobby.inviteLobbyID(), lobbyA);
+    checkInt("join request friend", lobby.inviteFromID(), friendB);
+    check("join request accepted", lobby.inviteAccepted());
+    checkInt("join request handlers", HITS[4] + HITS[5], 4);
+
+    // UserAchievementStored_t: name char[128] @9, cur u32 @140, max @144.
+    steamZero(p, 48);
+    string ach = "ACH_WIN_ONE_GAME";
+    for (int i = 0; i < ach.length; i++) {
+        string ch = ach[i];
+        int code = 0;
+        string letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ_";
+        for (int k = 0; k < letters.length; k++) {
+            string l = letters[k];
+            if (l == ch) { code = 65 + k; }
+        }
+        if (ch == "_") { code = 95; }
+        int at = 9 + i;
+        int sh = (at % 8) * 8;
+        p[at / 8] = p[at / 8] | (code << sh);
+    }
+    steam.simulateCallback(1103, p, 152);
+    checkStr("achievement name decoded", steam.stats().lastAchievementName(), "ACH_WIN_ONE_GAME");
+    checkInt("achievement facade handler", HITS[9], 1);
+    checkInt("achievement generic handler", HITS[10], 1);
+    steamPutU32(p, 140, 3);
+    steamPutU32(p, 144, 10);
+    steam.simulateCallback(1103, p, 148);
+    checkInt("progress is not an unlock", HITS[9], 1);
+    checkInt("progress value", steam.stats().lastAchievementProgress(), 3);
+
+    // UserStatsStored_t: game u64 @0, result @8 (16 / 12 bytes).
+    steamZero(p, 48);
+    steamPutU64(p, 0, 480);
+    steamPutU32(p, 8, 1);
+    steam.simulateCallback(1102, p, 16);
+    check("stored() after OK", steam.stats().stored());
+    checkInt("stored handlers", HITS[11] + HITS[12], 2);
+
+    // UserStatsReceived_t: game @0, result @8, user @12 (24 / 20 bytes).
+    steamPutU64(p, 12, friendA);
+    steam.simulateCallback(1101, p, 24);
+    check("requestDone() after OK", steam.stats().requestDone());
+    checkInt("received handler", HITS[13], 1);
+
+    // PersonaStateChange_t / AvatarImageLoaded_t.
+    steamZero(p, 48);
+    steamPutU64(p, 0, friendA);
+    steamPutU32(p, 8, 1);
+    steam.simulateCallback(304, p, 16);
+    checkInt("persona changed id", steam.friends().lastChangedID(), friendA);
+    checkInt("persona handler", HITS[15], 1);
+    steamPutU32(p, 8, 42);
+    steam.simulateCallback(334, p, 20);
+    checkInt("avatar user", steam.friends().loadedAvatarUser(), friendA);
+    checkInt("avatar handle", steam.friends().loadedAvatarHandle(), 42);
+    checkInt("avatar handler", HITS[16], 1);
+
+    // Unknown ids are counted, never decoded.
+    int before = steam.callbacks().callbackCount();
+    steam.simulateCallback(9999, p, 8);
+    checkInt("unknown id counted", steam.callbacks().callbackCount(), before + 1);
+    checkInt("lastCallbackID", steam.callbacks().lastCallbackID(), 9999);
+
+    // Truncated payloads are rejected, not misread.
+    steam.simulateCallback(504, p, 8);
+    checkInt("short LobbyEnter_t ignored", HITS[3], 1);
+
+    // SteamShutdown_t (empty payload).
+    steam.simulateCallback(704, p, 0);
+    check("steamShuttingDown", steam.callbacks().steamShuttingDown());
+    checkInt("shutdown handler", HITS[14], 1);
+
+    lobby.leave();
+    check("leave() clears joined", lobby.joined() == false);
+    checkInt("leave() clears chat", lobby.chatCount(), 0);
+}
+
+int main() {
+    Steam steam = new Steam();
+    degradePath(steam);
+    decoders();
+    wireHandlers(steam);
+    simulated(steam);
+    steam.destroy();
+    steam.destroy();
+    check("destroy() twice is safe", steam.ready() == false);
+    printline("");
+    printline("steam_test: " + TALLY[0] + " passed, " + TALLY[1] + " failed");
+    return TALLY[1];
+}

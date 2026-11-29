@@ -1,0 +1,372 @@
+mod export steam_api;
+
+// lobby.sr -- SteamLobby (features 5, 6, 7): create / join / leave, members,
+// lobby + member data, chat, invitations.
+//
+// Results arrive through the pump: LobbyCreated_t (onLobbyCreated, then
+// Steam enters the new lobby), LobbyEnter_t (onLobbyEntered),
+// LobbyInvite_t + GameLobbyJoinRequested_t (onLobbyInvite),
+// LobbyChatMsg_t (onChatMessage), LobbyChatUpdate_t (onMemberJoined /
+// onMemberLeft). Handlers read lobbyID() / inviteLobbyID() / chatAt() /
+// lastMemberID() instead of receiving payloads.
+//
+// LobbyCreated_t is the one decoded struct whose field offsets differ by
+// OS: the lobby id sits at byte 8 on Windows (16-byte payload, pack 8) and
+// at byte 4 on Linux (12-byte payload, pack 4). The payload size decides.
+
+int STEAM_LOBBY_MAX_MEMBERS = 250;
+int STEAM_CHAT_KEEP = 128;
+int STEAM_CHAT_BYTES = 4096;
+int STEAM_ENTER_SUCCESS = 1;
+int STEAM_MEMBER_ENTERED = 1;
+int STEAM_MEMBER_GONE = 30;
+
+// Lobby id from a LobbyCreated_t payload of either packing.
+int steamLobbyCreatedID(int[] payload, int payloadBytes) {
+    if (payloadBytes >= 16) { return steamU64At(payload, 8); }
+    if (payloadBytes >= 12) { return steamU64At(payload, 4); }
+    return 0;
+}
+
+class SteamLobby {
+    private int lid;
+    private bool inside;
+    private int lastRes;
+    private int createCall;
+    private int createdSeen;
+    private int createdRes;
+    private int joinCall;
+    private int invLobby;
+    private int invFrom;
+    private bool invAccepted;
+    private int memberChanged;
+    private int memberFlags;
+    private string[] chatText;
+    private int[] chatFrom;
+    private int[] cbuf;
+    private void () hCreated;
+    private void () hEntered;
+    private void () hInvite;
+    private void () hChat;
+    private void () hJoined;
+    private void () hLeft;
+    private bool hasCreated;
+    private bool hasEntered;
+    private bool hasInvite;
+    private bool hasChat;
+    private bool hasJoined;
+    private bool hasLeft;
+
+    construct() {
+        this.lid = 0;
+        this.inside = false;
+        this.lastRes = 0;
+        this.createCall = 0;
+        this.createdSeen = -1;
+        this.createdRes = -1;
+        this.joinCall = 0;
+        this.invLobby = 0;
+        this.invFrom = 0;
+        this.invAccepted = false;
+        this.memberChanged = 0;
+        this.memberFlags = 0;
+        this.chatText = [];
+        this.chatFrom = [];
+        this.cbuf = new int[513];
+        this.hasCreated = false;
+        this.hasEntered = false;
+        this.hasInvite = false;
+        this.hasChat = false;
+        this.hasJoined = false;
+        this.hasLeft = false;
+    }
+
+    // lobbyType: 0 private, 1 friends-only, 2 public, 3 invisible.
+    // Returns the pending call handle (0 = not issued); onLobbyCreated
+    // fires when Steam answers.
+    public int createLobby(int lobbyType, int maxMembers) {
+        int m = steamIface(STEAM_SLOT_MATCH);
+        if (m == 0) { return 0; }
+        if (lobbyType < 0) { lobbyType = 0; }
+        if (lobbyType > 3) { lobbyType = 3; }
+        if (maxMembers < 1) { maxMembers = 1; }
+        if (maxMembers > STEAM_LOBBY_MAX_MEMBERS) { maxMembers = STEAM_LOBBY_MAX_MEMBERS; }
+        this.createCall = SteamAPI_ISteamMatchmaking_CreateLobby(m, lobbyType, maxMembers);
+        this.createdSeen = -1;
+        this.createdRes = -1;
+        return this.createCall;
+    }
+
+    public bool join(int lobbyID) {
+        int m = steamIface(STEAM_SLOT_MATCH);
+        if (m == 0 || lobbyID == 0) { return false; }
+        if (this.lid != 0 && this.lid != lobbyID) { this.leave(); }
+        this.joinCall = SteamAPI_ISteamMatchmaking_JoinLobby(m, lobbyID);
+        return this.joinCall != 0;
+    }
+
+    // Join the lobby from the last invite (onLobbyInvite handler shortcut).
+    public bool acceptInvite() {
+        if (this.invLobby == 0) { return false; }
+        return this.join(this.invLobby);
+    }
+
+    public void leave() {
+        int m = steamIface(STEAM_SLOT_MATCH);
+        if (m != 0 && this.lid != 0) { SteamAPI_ISteamMatchmaking_LeaveLobby(m, this.lid); }
+        this.lid = 0;
+        this.inside = false;
+        this.chatText = [];
+        this.chatFrom = [];
+    }
+
+    public bool joined() { return this.inside && this.lid != 0; }
+    public int lobbyID() { return this.lid; }
+
+    // EResult of the last LobbyCreated_t, or EChatRoomEnterResponse of the
+    // last LobbyEnter_t (1 = success for both).
+    public int lastResult() { return this.lastRes; }
+
+    // ---- members ----
+
+    public int memberCount() {
+        int m = steamIface(STEAM_SLOT_MATCH);
+        if (m == 0 || this.lid == 0) { return 0; }
+        int n = steamI32(SteamAPI_ISteamMatchmaking_GetNumLobbyMembers(m, this.lid));
+        if (n < 0) { return 0; }
+        return n;
+    }
+
+    public int memberIDAt(int index) {
+        int m = steamIface(STEAM_SLOT_MATCH);
+        if (m == 0 || this.lid == 0) { return 0; }
+        if (index < 0 || index >= this.memberCount()) { return 0; }
+        return SteamAPI_ISteamMatchmaking_GetLobbyMemberByIndex(m, this.lid, index);
+    }
+
+    public int ownerID() {
+        int m = steamIface(STEAM_SLOT_MATCH);
+        if (m == 0 || this.lid == 0) { return 0; }
+        return SteamAPI_ISteamMatchmaking_GetLobbyOwner(m, this.lid);
+    }
+
+    // SteamID from the last LobbyChatUpdate_t (who joined or left).
+    public int lastMemberID() { return this.memberChanged; }
+
+    // ---- lobby + member data ----
+
+    public string lobbyData(string key) {
+        int m = steamIface(STEAM_SLOT_MATCH);
+        if (m == 0 || this.lid == 0 || key == null) { return ""; }
+        return steamStr(SteamAPI_ISteamMatchmaking_GetLobbyData(m, this.lid, key));
+    }
+
+    // Owner only; Steam ignores the call for other members.
+    public void setLobbyData(string key, string value) {
+        int m = steamIface(STEAM_SLOT_MATCH);
+        if (m == 0 || this.lid == 0 || key == null) { return; }
+        if (value == null) { value = ""; }
+        SteamAPI_ISteamMatchmaking_SetLobbyData(m, this.lid, key, value);
+    }
+
+    public string memberData(int memberID, string key) {
+        int m = steamIface(STEAM_SLOT_MATCH);
+        if (m == 0 || this.lid == 0 || memberID == 0 || key == null) { return ""; }
+        return steamStr(SteamAPI_ISteamMatchmaking_GetLobbyMemberData(m, this.lid, memberID, key));
+    }
+
+    // Sets data for the local user only.
+    public void setMemberData(string key, string value) {
+        int m = steamIface(STEAM_SLOT_MATCH);
+        if (m == 0 || this.lid == 0 || key == null) { return; }
+        if (value == null) { value = ""; }
+        SteamAPI_ISteamMatchmaking_SetLobbyMemberData(m, this.lid, key, value);
+    }
+
+    // ---- chat ----
+
+    public bool sendChat(string message) {
+        int m = steamIface(STEAM_SLOT_MATCH);
+        if (m == 0 || this.lid == 0 || message == null) { return false; }
+        int n = message.length + 1;
+        if (n > STEAM_CHAT_BYTES) { return false; }
+        return steamBool(SteamAPI_ISteamMatchmaking_SendLobbyChatMsg(m, this.lid, message, n));
+    }
+
+    // Received messages, oldest first (the last 128 are kept).
+    public int chatCount() { return this.chatText.length; }
+
+    public string chatAt(int index) {
+        if (index < 0 || index >= this.chatText.length) { return ""; }
+        return this.chatText[index];
+    }
+
+    public int chatSenderAt(int index) {
+        if (index < 0 || index >= this.chatFrom.length) { return 0; }
+        return this.chatFrom[index];
+    }
+
+    // ---- invitations (feature 6) ----
+
+    public bool inviteUser(int steamID) {
+        int m = steamIface(STEAM_SLOT_MATCH);
+        if (m == 0 || this.lid == 0 || steamID == 0) { return false; }
+        return steamBool(SteamAPI_ISteamMatchmaking_InviteUserToLobby(m, this.lid, steamID));
+    }
+
+    // Steam's own invite picker for the current lobby (needs the overlay).
+    public void openInviteDialog() {
+        int f = steamIface(STEAM_SLOT_FRIENDS);
+        if (f == 0 || this.lid == 0) { return; }
+        SteamAPI_ISteamFriends_ActivateGameOverlayInviteDialog(f, this.lid);
+    }
+
+    // From the last invite: the lobby, who sent it, and whether the local
+    // user already accepted it in the Steam UI (GameLobbyJoinRequested_t:
+    // join now) or it merely arrived (LobbyInvite_t: ask first).
+    public int inviteLobbyID() { return this.invLobby; }
+    public int inviteFromID() { return this.invFrom; }
+    public bool inviteAccepted() { return this.invAccepted; }
+
+    // ---- events ----
+
+    public void onLobbyCreated(void () handler) {
+        this.hCreated = handler;
+        this.hasCreated = true;
+    }
+
+    public void onLobbyEntered(void () handler) {
+        this.hEntered = handler;
+        this.hasEntered = true;
+    }
+
+    public void onLobbyInvite(void () handler) {
+        this.hInvite = handler;
+        this.hasInvite = true;
+    }
+
+    public void onChatMessage(void () handler) {
+        this.hChat = handler;
+        this.hasChat = true;
+    }
+
+    public void onMemberJoined(void () handler) {
+        this.hJoined = handler;
+        this.hasJoined = true;
+    }
+
+    public void onMemberLeft(void () handler) {
+        this.hLeft = handler;
+        this.hasLeft = true;
+    }
+
+    private void keepChat(string text, int from) {
+        if (this.chatText.length >= STEAM_CHAT_KEEP) {
+            string[] t = [];
+            int[] f = [];
+            for (int i = 1; i < this.chatText.length; i++) {
+                t.push(this.chatText[i]);
+                f.push(this.chatFrom[i]);
+            }
+            this.chatText = t;
+            this.chatFrom = f;
+        }
+        this.chatText.push(text);
+        this.chatFrom.push(from);
+    }
+
+    // Pump side: decode one payload this facade owns.
+    //
+    // Steam posts LobbyCreated_t and LobbyEnter_t both as a broadcast
+    // callback AND as the CreateLobby / JoinLobby call result (seen live:
+    // onLobbyCreated fired twice), so a repeat of the same outcome is dropped.
+    public void dispatch(int callbackID, int[] payload, int payloadBytes) {
+        if (callbackID == STEAM_CB_LOBBY_CREATED) {
+            if (payloadBytes < 12) { return; }
+            int res = steamI32At(payload, 0);
+            int made = 0;
+            if (res == STEAM_RESULT_OK) { made = steamLobbyCreatedID(payload, payloadBytes); }
+            if (this.createCall == 0 && made == this.createdSeen && res == this.createdRes) { return; }
+            this.createdSeen = made;
+            this.createdRes = res;
+            this.lastRes = res;
+            this.createCall = 0;
+            if (res == STEAM_RESULT_OK) { this.lid = made; }
+            if (this.hasCreated) { this.hCreated(); }
+            return;
+        }
+        if (callbackID == STEAM_CB_LOBBY_ENTER) {
+            if (payloadBytes < 20) { return; }
+            int resp = steamU32At(payload, 16);
+            if (resp == STEAM_ENTER_SUCCESS && this.inside && this.lid == steamU64At(payload, 0)) { return; }
+            this.lastRes = resp;
+            this.joinCall = 0;
+            if (resp == STEAM_ENTER_SUCCESS) {
+                this.lid = steamU64At(payload, 0);
+                this.inside = true;
+                this.chatText = [];
+                this.chatFrom = [];
+            }
+            if (this.hasEntered) { this.hEntered(); }
+            return;
+        }
+        if (callbackID == STEAM_CB_LOBBY_INVITE) {
+            if (payloadBytes < 16) { return; }
+            this.invFrom = steamU64At(payload, 0);
+            this.invLobby = steamU64At(payload, 8);
+            this.invAccepted = false;
+            if (this.hasInvite) { this.hInvite(); }
+            return;
+        }
+        if (callbackID == STEAM_CB_LOBBY_JOIN_REQUESTED) {
+            if (payloadBytes < 16) { return; }
+            this.invLobby = steamU64At(payload, 0);
+            this.invFrom = steamU64At(payload, 8);
+            this.invAccepted = true;
+            if (this.hasInvite) { this.hInvite(); }
+            return;
+        }
+        if (callbackID == STEAM_CB_LOBBY_CHAT_UPDATE) {
+            if (payloadBytes < 28) { return; }
+            if (steamU64At(payload, 0) != this.lid) { return; }
+            this.memberChanged = steamU64At(payload, 8);
+            this.memberFlags = steamU32At(payload, 24);
+            if ((this.memberFlags & STEAM_MEMBER_ENTERED) != 0) {
+                if (this.hasJoined) { this.hJoined(); }
+                return;
+            }
+            if ((this.memberFlags & STEAM_MEMBER_GONE) != 0) {
+                if (this.hasLeft) { this.hLeft(); }
+            }
+            return;
+        }
+        if (callbackID == STEAM_CB_LOBBY_CHAT_MSG) {
+            if (payloadBytes < 24) { return; }
+            int lobby = steamU64At(payload, 0);
+            if (lobby != this.lid) { return; }
+            int from = steamU64At(payload, 8);
+            int chatID = steamU32At(payload, 20);
+            string text = "";
+            int m = steamIface(STEAM_SLOT_MATCH);
+            if (m != 0) {
+                int[] who = new int[2];
+                int[] kind = new int[2];
+                steamZero(this.cbuf, 513);
+                int n = steamI32(SteamAPI_ISteamMatchmaking_GetLobbyChatEntry(m, lobby, chatID, who, this.cbuf, STEAM_CHAT_BYTES, kind));
+                if (n > 0) { text = steamCStrAt(this.cbuf, 0, n); }
+            }
+            this.keepChat(text, from);
+            if (this.hasChat) { this.hChat(); }
+        }
+    }
+
+    public void destroy() {
+        this.leave();
+        this.hasCreated = false;
+        this.hasEntered = false;
+        this.hasInvite = false;
+        this.hasChat = false;
+        this.hasJoined = false;
+        this.hasLeft = false;
+    }
+}

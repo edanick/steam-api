@@ -1,0 +1,141 @@
+mod export steam_api;
+
+// user.sr -- SteamUser (feature 10: identity, level, user data folder,
+// auth ticket) plus the 64-bit SteamID decode.
+//
+// CSteamID bitfield (steamclientpublic.h, little-endian): account id bits
+// 0-31, instance bits 32-51, account type bits 52-55, universe bits 56-63.
+
+int STEAM_TICKET_BYTES = 1024;
+
+string steamAccountTypeName(int t) {
+    if (t == 1) { return "individual"; }
+    if (t == 2) { return "multiseat"; }
+    if (t == 3) { return "gameserver"; }
+    if (t == 4) { return "anongameserver"; }
+    if (t == 5) { return "pending"; }
+    if (t == 6) { return "contentserver"; }
+    if (t == 7) { return "clan"; }
+    if (t == 8) { return "chat"; }
+    if (t == 9) { return "consoleuser"; }
+    if (t == 10) { return "anon"; }
+    return "invalid";
+}
+
+string steamUniverseName(int u) {
+    if (u == 1) { return "public"; }
+    if (u == 2) { return "beta"; }
+    if (u == 3) { return "internal"; }
+    if (u == 4) { return "dev"; }
+    return "invalid";
+}
+
+// Public SteamID decoders (usable on any id: friends, lobby members, ...).
+public int steamAccountIDOf(int steamID) {
+    return steamID & 0xFFFFFFFF;
+}
+
+public int steamInstanceOf(int steamID) {
+    return (steamID >> 32) & 0xFFFFF;
+}
+
+public string steamAccountTypeOf(int steamID) {
+    return steamAccountTypeName((steamID >> 52) & 0xF);
+}
+
+public string steamUniverseOf(int steamID) {
+    return steamUniverseName((steamID >> 56) & 0xFF);
+}
+
+class SteamUser {
+    private int ticket;
+    private int ticketLen;
+    private int[] tbuf;
+
+    construct() {
+        this.ticket = 0;
+        this.ticketLen = 0;
+        this.tbuf = new int[129];
+    }
+
+    // Raw 64-bit CSteamID value (0 when Steam is not ready).
+    public int steamID() {
+        int u = steamIface(STEAM_SLOT_USER);
+        if (u == 0) { return 0; }
+        return SteamAPI_ISteamUser_GetSteamID(u);
+    }
+
+    public int accountID() { return steamAccountIDOf(this.steamID()); }
+    public string accountType() { return steamAccountTypeOf(this.steamID()); }
+    public string universe() { return steamUniverseOf(this.steamID()); }
+
+    public bool loggedOn() {
+        int u = steamIface(STEAM_SLOT_USER);
+        if (u == 0) { return false; }
+        return steamBool(SteamAPI_ISteamUser_BLoggedOn(u));
+    }
+
+    public string personaName() {
+        int f = steamIface(STEAM_SLOT_FRIENDS);
+        if (f == 0) { return ""; }
+        return steamStr(SteamAPI_ISteamFriends_GetPersonaName(f));
+    }
+
+    public int playerLevel() {
+        int u = steamIface(STEAM_SLOT_USER);
+        if (u == 0) { return 0; }
+        return steamI32(SteamAPI_ISteamUser_GetPlayerSteamLevel(u));
+    }
+
+    // Per-user, per-game folder for save data ("" when unavailable).
+    public string userDataFolder() {
+        int u = steamIface(STEAM_SLOT_USER);
+        if (u == 0) { return ""; }
+        int[] buf = new int[129];
+        if (steamBool(SteamAPI_ISteamUser_GetUserDataFolder(u, buf, 1024)) == false) { return ""; }
+        return steamCStrAt(buf, 0, 1024);
+    }
+
+    // Opaque auth-session ticket handle (0 when unavailable). A new request
+    // cancels the previous ticket; destroy() cancels the last one.
+    public int authTicket() {
+        int u = steamIface(STEAM_SLOT_USER);
+        if (u == 0) { return 0; }
+        this.cancelAuthTicket();
+        steamZero(this.tbuf, 129);
+        int[] len = new int[1];
+        int h = steamU32(SteamAPI_ISteamUser_GetAuthSessionTicket(u, this.tbuf, STEAM_TICKET_BYTES, len, 0));
+        if (h == 0) { return 0; }
+        this.ticket = h;
+        this.ticketLen = steamU32(len[0]);
+        if (this.ticketLen > STEAM_TICKET_BYTES) { this.ticketLen = STEAM_TICKET_BYTES; }
+        return h;
+    }
+
+    public int authTicketSize() { return this.ticketLen; }
+
+    // Ticket bytes as lowercase hex (what a game server or web backend checks).
+    public string authTicketHex() {
+        string digits = "0123456789abcdef";
+        string out = "";
+        for (int i = 0; i < this.ticketLen; i++) {
+            int b = steamU8At(this.tbuf, i);
+            string hi = digits[b >> 4];
+            string lo = digits[b & 15];
+            out = out + hi + lo;
+        }
+        return out;
+    }
+
+    public void cancelAuthTicket() {
+        if (this.ticket == 0) { return; }
+        int u = steamIface(STEAM_SLOT_USER);
+        if (u != 0) { SteamAPI_ISteamUser_CancelAuthTicket(u, this.ticket); }
+        this.ticket = 0;
+        this.ticketLen = 0;
+    }
+
+    public void destroy() {
+        this.cancelAuthTicket();
+    }
+}

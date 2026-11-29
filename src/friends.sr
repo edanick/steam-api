@@ -1,0 +1,235 @@
+mod export steam_api;
+
+// friends.sr -- SteamFriends (features 1, 2, 8, 9): rich presence ("now
+// playing"), the Shift+Tab overlay, the friend list, persona state, and the
+// avatar handles that SteamUtils turns into RGBA.
+//
+// Events (void () only): onOverlayActive (GameOverlayActivated_t),
+// onFriendStateChange (PersonaStateChange_t), onAvatarLoaded
+// (AvatarImageLoaded_t). Handlers read overlayActive() / lastChangedID() /
+// loadedAvatarUser() + loadedAvatarHandle().
+
+int STEAM_FRIEND_FLAG_IMMEDIATE = 4;
+
+string steamPersonaStateName(int s) {
+    if (s == 1) { return "online"; }
+    if (s == 2) { return "busy"; }
+    if (s == 3) { return "away"; }
+    if (s == 4) { return "snooze"; }
+    if (s == 5) { return "trade"; }
+    if (s == 6) { return "play"; }
+    if (s == 7) { return "invisible"; }
+    return "offline";
+}
+
+class SteamFriends {
+    private bool ovl;
+    private int changedID;
+    private int changeFlags;
+    private int avUser;
+    private int avHandle;
+    private void () hOverlay;
+    private void () hState;
+    private void () hAvatar;
+    private bool hasOverlay;
+    private bool hasState;
+    private bool hasAvatar;
+
+    construct() {
+        this.ovl = false;
+        this.changedID = 0;
+        this.changeFlags = 0;
+        this.avUser = 0;
+        this.avHandle = 0;
+        this.hasOverlay = false;
+        this.hasState = false;
+        this.hasAvatar = false;
+    }
+
+    public string personaName() {
+        int f = steamIface(STEAM_SLOT_FRIENDS);
+        if (f == 0) { return ""; }
+        return steamStr(SteamAPI_ISteamFriends_GetPersonaName(f));
+    }
+
+    // ---- friend list (regular friends only) ----
+
+    public int friendCount() {
+        int f = steamIface(STEAM_SLOT_FRIENDS);
+        if (f == 0) { return 0; }
+        int n = steamI32(SteamAPI_ISteamFriends_GetFriendCount(f, STEAM_FRIEND_FLAG_IMMEDIATE));
+        if (n < 0) { return 0; }
+        return n;
+    }
+
+    public int friendIDAt(int index) {
+        int f = steamIface(STEAM_SLOT_FRIENDS);
+        if (f == 0) { return 0; }
+        if (index < 0 || index >= this.friendCount()) { return 0; }
+        return SteamAPI_ISteamFriends_GetFriendByIndex(f, index, STEAM_FRIEND_FLAG_IMMEDIATE);
+    }
+
+    public string friendNameAt(int index) {
+        return this.nameOf(this.friendIDAt(index));
+    }
+
+    // "ingame" while the friend runs any game, else the persona state:
+    // "online" / "offline" / "busy" / "away" / "snooze" / "trade" / "play".
+    public string friendStateAt(int index) {
+        return this.stateOf(this.friendIDAt(index));
+    }
+
+    // The friend's rich-presence text ("status", else "steam_display").
+    public string friendGameAt(int index) {
+        int id = this.friendIDAt(index);
+        string v = this.richPresenceOf(id, "status");
+        if (v == "") { v = this.richPresenceOf(id, "steam_display"); }
+        return v;
+    }
+
+    // App id of the game the friend is running (0 when not in a game).
+    public int friendGameIDAt(int index) {
+        int f = steamIface(STEAM_SLOT_FRIENDS);
+        int id = this.friendIDAt(index);
+        if (f == 0 || id == 0) { return 0; }
+        int[] gi = new int[5];
+        if (steamBool(SteamAPI_ISteamFriends_GetFriendGamePlayed(f, id, gi)) == false) { return 0; }
+        return gi[0] & 0xFFFFFF;
+    }
+
+    // ---- per-id lookups (any SteamID: friends, lobby members, ...) ----
+
+    public string nameOf(int steamID) {
+        int f = steamIface(STEAM_SLOT_FRIENDS);
+        if (f == 0 || steamID == 0) { return ""; }
+        return steamStr(SteamAPI_ISteamFriends_GetFriendPersonaName(f, steamID));
+    }
+
+    public string stateOf(int steamID) {
+        int f = steamIface(STEAM_SLOT_FRIENDS);
+        if (f == 0 || steamID == 0) { return "offline"; }
+        int[] gi = new int[5];
+        if (steamBool(SteamAPI_ISteamFriends_GetFriendGamePlayed(f, steamID, gi))) { return "ingame"; }
+        return steamPersonaStateName(steamI32(SteamAPI_ISteamFriends_GetFriendPersonaState(f, steamID)));
+    }
+
+    public string richPresenceOf(int steamID, string key) {
+        int f = steamIface(STEAM_SLOT_FRIENDS);
+        if (f == 0 || steamID == 0 || key == null) { return ""; }
+        return steamStr(SteamAPI_ISteamFriends_GetFriendRichPresence(f, steamID, key));
+    }
+
+    // Ask Steam to download a user's name + avatar; onFriendStateChange /
+    // onAvatarLoaded fire when it lands. False means the data is already here.
+    public bool requestUserInformation(int steamID) {
+        int f = steamIface(STEAM_SLOT_FRIENDS);
+        if (f == 0 || steamID == 0) { return false; }
+        return steamBool(SteamAPI_ISteamFriends_RequestUserInformation(f, steamID, 0));
+    }
+
+    // ---- avatars (feature 9) ----
+
+    // Image handle for SteamUtils.getImageSize / getImageRGBA. avatarSize:
+    // 0 small (32px), 1 medium (64px), 2 large (184px). 0 = no avatar,
+    // -1 = still loading (onAvatarLoaded fires when it arrives).
+    public int avatarHandle(int steamID, int avatarSize) {
+        int f = steamIface(STEAM_SLOT_FRIENDS);
+        if (f == 0 || steamID == 0) { return 0; }
+        if (avatarSize <= 0) { return steamI32(SteamAPI_ISteamFriends_GetSmallFriendAvatar(f, steamID)); }
+        if (avatarSize == 1) { return steamI32(SteamAPI_ISteamFriends_GetMediumFriendAvatar(f, steamID)); }
+        return steamI32(SteamAPI_ISteamFriends_GetLargeFriendAvatar(f, steamID));
+    }
+
+    public int loadedAvatarUser() { return this.avUser; }
+    public int loadedAvatarHandle() { return this.avHandle; }
+
+    // ---- overlay (feature 2) ----
+
+    // dialog: "" or "Friends", "Community", "Players", "Settings",
+    // "OfficialGameGroup", "Stats", "Achievements".
+    public void activateOverlay(string dialog) {
+        int f = steamIface(STEAM_SLOT_FRIENDS);
+        if (f == 0) { return; }
+        if (dialog == null) { dialog = ""; }
+        SteamAPI_ISteamFriends_ActivateGameOverlay(f, dialog);
+    }
+
+    public bool overlayActive() { return this.ovl; }
+
+    // ---- rich presence (feature 1) ----
+
+    // "status" shows in the friends list; "steam_display" selects a
+    // localization token. Keys/values are limited by Steam (64 / 256 chars).
+    public void setRichPresence(string key, string value) {
+        int f = steamIface(STEAM_SLOT_FRIENDS);
+        if (f == 0 || key == null) { return; }
+        if (value == null) { value = ""; }
+        SteamAPI_ISteamFriends_SetRichPresence(f, key, value);
+    }
+
+    public void clearRichPresence() {
+        int f = steamIface(STEAM_SLOT_FRIENDS);
+        if (f == 0) { return; }
+        SteamAPI_ISteamFriends_ClearRichPresence(f);
+    }
+
+    // Invite a friend to the running game (connect string shows up in the
+    // friend's GameRichPresenceJoinRequested_t / launch command line).
+    public bool inviteToGame(int steamID, string connectString) {
+        int f = steamIface(STEAM_SLOT_FRIENDS);
+        if (f == 0 || steamID == 0) { return false; }
+        if (connectString == null) { connectString = ""; }
+        return steamBool(SteamAPI_ISteamFriends_InviteUserToGame(f, steamID, connectString));
+    }
+
+    // ---- events ----
+
+    public void onOverlayActive(void () handler) {
+        this.hOverlay = handler;
+        this.hasOverlay = true;
+    }
+
+    public void onFriendStateChange(void () handler) {
+        this.hState = handler;
+        this.hasState = true;
+    }
+
+    public void onAvatarLoaded(void () handler) {
+        this.hAvatar = handler;
+        this.hasAvatar = true;
+    }
+
+    // SteamID from the last PersonaStateChange_t, and its EPersonaChange flags.
+    public int lastChangedID() { return this.changedID; }
+    public int lastChangeFlags() { return this.changeFlags; }
+
+    // Pump side: decode one payload this facade owns.
+    public void dispatch(int callbackID, int[] payload, int payloadBytes) {
+        if (callbackID == STEAM_CB_OVERLAY_ACTIVATED) {
+            if (payloadBytes < 1) { return; }
+            this.ovl = steamU8At(payload, 0) != 0;
+            if (this.hasOverlay) { this.hOverlay(); }
+            return;
+        }
+        if (callbackID == STEAM_CB_PERSONA_STATE_CHANGE) {
+            if (payloadBytes < 12) { return; }
+            this.changedID = steamU64At(payload, 0);
+            this.changeFlags = steamI32At(payload, 8);
+            if (this.hasState) { this.hState(); }
+            return;
+        }
+        if (callbackID == STEAM_CB_AVATAR_LOADED) {
+            if (payloadBytes < 12) { return; }
+            this.avUser = steamU64At(payload, 0);
+            this.avHandle = steamI32At(payload, 8);
+            if (this.hasAvatar) { this.hAvatar(); }
+        }
+    }
+
+    public void destroy() {
+        this.hasOverlay = false;
+        this.hasState = false;
+        this.hasAvatar = false;
+        this.ovl = false;
+    }
+}

@@ -1,0 +1,15 @@
+{
+    name: "steam_api",
+    version: "0.1.0",
+    description: "Steamworks SDK wrapper: presence, overlay, achievements, lobbies",
+    author: "Silver",
+    copyright: "Copyright 2026 Silver",
+    type: "quicksilver",
+    entry: "src/steam_api.sr",
+    sources: [ "src/steam_api.sr", "src/callbacks.sr", "src/steam.sr", "src/user.sr", "src/friends.sr", "src/stats.sr", "src/lobby.sr", "src/utils.sr" ],
+    output: "build/steam_api.qs",
+    nativeModules: [
+        { module: "steam", windows: "steam_api64.dll", linux: "libsteam_api.so" },
+        { module: "steamlibc", windows: "ucrtbase.dll", linux: "libc.so.6" }
+    ]
+}
