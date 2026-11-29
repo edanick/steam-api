@@ -1,4 +1,4 @@
-# steam_api.qs — Steamworks for Silver
+# Steam API - Steamworks for Silver
 
 A [Steamworks](https://partner.steamgames.com/sdk) wrapper for Silver, shipped as a
 QuickSilver `.qs` library. It lets a game plug into Steam from a handful of lines:
