@@ -302,3 +302,11 @@ steam_api/
 ## License
 
 Copyright 2026 Silver.
+
+## Trademarks
+
+*Steam*, *Steamworks*, and the Steam logo are trademarks of Valve Corporation.
+Steam API is an independent library, not affiliated with, endorsed by, or
+sponsored by Valve. It ships none of Valve's code or SDK content — it only
+calls the exports of the Steamworks redistributable, which you obtain
+separately from Valve.
